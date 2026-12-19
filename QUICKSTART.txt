@@ -1,0 +1,25 @@
+INTEGRATION BUILDER — 60 SECONDS
+=================================
+
+Node 20+. No dependencies, nothing to install.
+
+No API key needed for any of this:
+
+    node verify.mjs                           gates + sandbox + 13 tests
+    node generated/calendly/run-sync.mjs      run the connector (sandbox)
+    node demo.mjs                             narrated walkthrough
+    node generate.mjs --plan                  what a live run would do
+
+To generate for real:
+
+    export GEMINI_API_KEY=...                 aistudio.google.com/apikey (free)
+    node generate.mjs --vendor calendly --lang node
+    node verify.mjs out/calendly-node
+
+Other languages:
+
+    node generate.mjs --lang python
+    node generate.mjs --lang go
+
+You do NOT need a second LLM key. Gemini alone is enough.
+GROQ_API_KEY / OPENROUTER_API_KEY are optional failover if a free quota runs out.

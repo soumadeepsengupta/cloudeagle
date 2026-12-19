@@ -1,0 +1,31 @@
+/**
+ * Plus Jakarta Sans is the CloudEagle system face. JetBrains Mono is kept for
+ * code surfaces only — the design system names no mono, and generated code
+ * needs one. Both are self-hosted: no build step, no font CDN, no layout shift
+ * from a late swap beyond the one `font-display: swap` allows.
+ */
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: normal; font-weight: 400; font-display: swap;
+  src: url("/fonts/jakarta-400.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: normal; font-weight: 500; font-display: swap;
+  src: url("/fonts/jakarta-500.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: normal; font-weight: 600; font-display: swap;
+  src: url("/fonts/jakarta-600.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: normal; font-weight: 700; font-display: swap;
+  src: url("/fonts/jakarta-700.woff2") format("woff2");
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal; font-weight: 100 800; font-display: swap;
+  src: url("/fonts/jetbrains-mono-var.woff2") format("woff2");
+}

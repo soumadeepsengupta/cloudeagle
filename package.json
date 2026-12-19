@@ -1,0 +1,22 @@
+{
+  "name": "integration-builder",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Point it at a SaaS vendor's API documentation; get back a working, gated connector.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "verify": "node verify.mjs",
+    "generate": "node generate.mjs --vendor calendly --lang node",
+    "plan": "node generate.mjs --plan",
+    "sync": "node generated/calendly/run-sync.mjs --sandbox",
+    "demo": "node demo.mjs",
+    "test": "node --test test/*.test.mjs",
+    "doctor": "node doctor.mjs"
+  },
+  "dependencies": {},
+  "main": "generate.mjs"
+}

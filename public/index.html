@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CloudEagle · Integration Builder</title>
+  <meta name="description" content="Generate a reviewed, gated SaaS integration from API documentation.">
+  <link rel="icon" href="/assets/logo-light.png">
+
+  <!-- Self-hosted so the app renders the same with no network and on a locked-
+       down host. Latin subsets only: the interface ships no other script. -->
+  <link rel="preload" href="/fonts/jakarta-400.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/jakarta-700.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/fonts.css">
+  <link rel="stylesheet" href="/styles.css">
+
+  <script>
+    // Set before first paint so a dark-theme user never sees a white flash.
+    try {
+      const saved = localStorage.getItem("ce-ib-theme");
+      document.documentElement.dataset.theme =
+        saved === "dark" || saved === "light"
+          ? saved
+          : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    } catch { /* storage unavailable; the default attribute stands */ }
+  </script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="/app/main.mjs"></script>
+</body>
+</html>

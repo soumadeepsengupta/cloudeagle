@@ -1,0 +1,76 @@
+{
+  "vendor": "GitHub",
+  "base_url": "https://api.github.com",
+  "doc_url": "https://docs.github.com/en/rest/users/users",
+  "auth": {
+    "kind": "bearer_token",
+    "header": "Authorization",
+    "scheme": "Bearer",
+    "scopes": ["read:user", "read:org"],
+    "refresh_token_rotates": false,
+    "source": "/en/rest/authentication/authenticating-to-the-rest-api"
+  },
+  "pagination": {
+    "kind": "link_header",
+    "token_param": "since",
+    "size_param": "per_page",
+    "default_size": 30,
+    "items_path": "",
+    "source": "/en/rest/using-the-rest-api/using-pagination-in-the-rest-api"
+  },
+  "rate_limit": {
+    "requests": 5000,
+    "window_seconds": 3600,
+    "scope": "user",
+    "limit_header": "x-ratelimit-limit",
+    "remaining_header": "x-ratelimit-remaining",
+    "reset_header": "x-ratelimit-reset",
+    "retry_status": 403,
+    "source": "/en/rest/using-the-rest-api/rate-limits-for-the-rest-api"
+  },
+  "endpoints": [
+    {
+      "name": "org_members",
+      "path": "/orgs/{org}/members",
+      "method": "GET",
+      "purpose": "users",
+      "items_path": "",
+      "required_params": { "org": "string" },
+      "description": "People in the organisation",
+      "summary": "Everyone with a seat in the org, which is the list a licence review starts from.",
+      "source": "/en/rest/orgs/members"
+    },
+    {
+      "name": "user_events",
+      "path": "/users/{username}/events",
+      "method": "GET",
+      "purpose": "usage",
+      "items_path": "",
+      "required_params": { "username": "string" },
+      "description": "What each person has been doing",
+      "summary": "Recent public activity for one person, used to tell an active seat from a dormant one.",
+      "source": "/en/rest/activity/events"
+    },
+    {
+      "name": "audit_log",
+      "path": "/orgs/{org}/audit-log",
+      "method": "GET",
+      "purpose": "usage",
+      "items_path": "",
+      "required_params": { "org": "string" },
+      "requires_plan": "Enterprise Cloud",
+      "description": "Sign-in and admin history",
+      "summary": "A true last-seen time rather than one inferred from activity. Enterprise Cloud only.",
+      "source": "/en/rest/orgs/orgs#get-the-audit-log-for-an-organization"
+    }
+  ],
+  "conventions": [
+    "Paging is advertised in a Link header, not in the response body.",
+    "Over-rate responses come back as 403 with x-ratelimit-remaining at 0, not 429.",
+    "List endpoints return a bare JSON array rather than an envelope object."
+  ],
+  "open_questions": [
+    "Whether the org uses Enterprise Cloud, which decides if the audit log is callable."
+  ],
+  "confidence": 0.88
+}
