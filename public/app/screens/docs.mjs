@@ -2,8 +2,9 @@
 import { h, fill } from "../ui.mjs";
 import { Actions, BookIcon, Cta, Head, Live, LockIcon } from "../chrome.mjs";
 
-export function ScreenDocs({ onSubmit }) {
-  let url = "", vendor = "", text = "", pasting = false, busy = false;
+export function ScreenDocs({ onSubmit, initial = {} }) {
+  let { url = "", vendor = "", text = "" } = initial;
+  let pasting = Boolean(text), busy = false;
 
   const live = Live();
   // display:contents keeps this swap container out of the box tree, so the
@@ -22,8 +23,10 @@ export function ScreenDocs({ onSubmit }) {
     }),
     fields, live.el, actions.el);
 
-  const ready = () => (pasting ? text.trim().length > 200 : url.trim().length > 8);
-  const reachable = () => /^https?:\/\/\S+\.\S+/.test(url.trim());
+  // Matches the server: anything shorter is not documentation, and used to be
+  // sent and then quietly ignored in favour of something else.
+  const ready = () => (pasting ? text.trim().length > 200 : reachable());
+  const reachable = () => /^https?:\/\/[^\s.]+\.\S+/.test(withScheme(url));
 
   function sync() {
     go.disabled = !ready() || busy;
@@ -36,7 +39,7 @@ export function ScreenDocs({ onSubmit }) {
     const name = (vendor.trim() || guess(url)).toLowerCase()
       .replace(/[^a-z0-9_-]/g, "") || "vendor";
     vendor = name;
-    onSubmit({ url: pasting ? null : url.trim(), text: pasting ? text.trim() : "", vendor: name });
+    onSubmit({ url: pasting ? null : withScheme(url), text: pasting ? text.trim() : "", vendor: name });
   }
 
   function draw() {
@@ -47,7 +50,7 @@ export function ScreenDocs({ onSubmit }) {
         oninput: (e) => { url = e.target.value; reach.hidden = !reachable(); sync(); },
         onkeydown: (e) => { if (e.key === "Enter") submit(); },
       });
-      const reach = h("span", { class: "reach" }, "looks reachable");
+      const reach = h("span", { class: "reach" }, "looks like a web address");
       reach.hidden = !reachable();
 
       const name = h("input", {
@@ -86,7 +89,7 @@ export function ScreenDocs({ onSubmit }) {
         h("label", { class: "field" },
           h("span", { class: "lab" }, "Paste the reference"), area,
           h("span", { class: "hint" },
-            "This goes straight into the one prompt. It is not stored anywhere else.")),
+            "At least a few paragraphs. It goes to the AI model and nowhere else.")),
         h("label", { class: "field" },
           h("span", { class: "lab" }, "Call this integration"), name),
         h("p", { style: { marginTop: "26px", fontSize: "13.5px" } },
@@ -108,6 +111,12 @@ export function ScreenDocs({ onSubmit }) {
   };
 }
 
+/** People paste addresses without the https:// their browser hides from them. */
+const withScheme = (u) => {
+  const t = u.trim();
+  return !t || /^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : `https://${t}`;
+};
+
 function guess(url) {
-  try { return new URL(url).hostname.split(".").slice(-2)[0] ?? ""; } catch { return ""; }
+  try { return new URL(withScheme(url)).hostname.split(".").slice(-2)[0] ?? ""; } catch { return ""; }
 }

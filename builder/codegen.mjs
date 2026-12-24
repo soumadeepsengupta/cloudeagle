@@ -102,7 +102,12 @@ OUTPUT FORMAT - exactly this, nothing else, no prose before or after:
 Produce every file in the requested layout. Files must be complete and runnable,
 not sketches or excerpts.`;
 
-export function buildUserPrompt(specJson, target, vendor, scopes, fields) {
+/**
+ * @param extra.env      [{ name, comment }] the exact settings the shipped .env holds
+ * @param extra.answers  [{ question, answer }] what the customer told us on the review screen
+ */
+export function buildUserPrompt(specJson, target, vendor, scopes, fields, extra = {}) {
+  const { env = [], answers = [] } = extra;
   const layout = target.layout.map((p) => "  " + p.replace("{pkg}", vendor.toLowerCase())).join("\n");
   return `Vendor: ${vendor}
 Target language: ${target.label}
@@ -118,7 +123,22 @@ FIELDS THE CUSTOMER ENABLED: ${fields.join(", ")}
 
 Generate only what those scopes require. A scope the customer did not enable
 must not appear in the code at all.
+${env.length ? `
+CONFIGURATION - the customer is handed a .env with exactly these names. Read
+these and no others; a name of your own is a setting they will never find:
+${env.map((e) => `  ${e.name}${e.comment ? `  (${e.comment})` : ""}`).join("\n")}
 
+THE ENTRY POINT (${target.layout.find((p) => /run|main/.test(p))}) runs one complete sync with no arguments. It prints
+one line per person collected and a final count, then exits 0. It exits 1 when a
+person has to fix something (a missing setting, a refused credential) and 2 when
+the vendor could not be reached. It contains no mock, no sample data and no
+sandbox branch: the stand-in is supplied from outside.
+${target.key === "node"
+    ? "Call the global fetch at request time; do not import an HTTP module.\n"
+    : "At start-up it loads .env from the working directory when there is one\n(KEY=VALUE lines, # comments), without overriding variables already set.\n"}` : ""}${answers.length ? `
+WHAT THE CUSTOMER TOLD US - build for this, not for an assumption:
+${answers.map((a) => `  ${a.question}\n    -> ${a.answer}`).join("\n")}
+` : ""}
 INTEGRATION SPEC:
 ${specJson}
 `;

@@ -16,19 +16,21 @@
  */
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join, dirname, extname, normalize } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname, extname, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { TARGETS } from "./builder/codegen.mjs";
 import { loadBundled, fetchDocs } from "./builder/docIngest.mjs";
-import { availableProviders } from "./builder/models.mjs";
+import { availableProviders, keysFor } from "./builder/models.mjs";
 import { BuildRun, Client } from "./builder/pipeline.mjs";
 import { makeSpec, endpointsFor } from "./builder/spec.mjs";
 import { extractSpec, generateCode, providerReport, SPEC_CONFIDENCE_FLOOR } from "./builder/stages.mjs";
 import * as review from "./builder/review.mjs";
-import { calendlyRows, loadSpec } from "./builder/sandbox.mjs";
+import { calendlyRows } from "./builder/sandbox.mjs";
 import { load as loadEnv } from "./builder/env.mjs";
+import { assemble, settings } from "./kit/assemble.mjs";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const WEB = join(ROOT, "public");
@@ -43,6 +45,26 @@ const WEB = join(ROOT, "public");
  */
 const WRITABLE = process.env.VERCEL ? "/tmp" : ROOT;
 loadEnv(join(ROOT, ".env"));
+
+/** Running for strangers on the internet, rather than for you on this machine. */
+const HOSTED = Boolean(process.env.VERCEL);
+
+/**
+ * How long one request may work before it stops itself.
+ *
+ * Vercel kills a function at maxDuration (300 seconds, set in vercel.json) and
+ * the browser is told nothing at all. Stopping first leaves time to say what
+ * happened, so this has to stay comfortably under that number.
+ */
+const BUDGET_MS = () => Number(process.env.RUN_BUDGET_MS) || (HOSTED ? 280_000 : 900_000);
+const HEARTBEAT_MS = 10_000;
+
+/**
+ * The browser sends the reviewed documentation back when it asks for code, and
+ * Vercel refuses any request body over 4.5 MB. Anything that would not survive
+ * that trip is refused at step 1, where the person can still act on it.
+ */
+const MAX_DOC_BYTES = 3_500_000;
 
 const PORT = Number(process.env.PORT ?? 4000);
 // Defaults to loopback because this server spends your model quota and will
@@ -68,52 +90,80 @@ const MIME = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=u
 /**
  * Turn a provider failure into one sentence and one action.
  *
- * The aggregate error names every provider and every status, which is the
- * right thing to keep but the wrong thing to show someone who just wants
- * their integration. The detail is still returned underneath.
+ * Decided from the recorded cause, never from the wording of the message. The
+ * long message ends with general advice that mentions "unavailable" and "cut
+ * off", and matching on words told everyone their model was busy, including
+ * people whose key had been refused.
  */
-function explain(message) {
-  const m = String(message);
-  if (/quota exhausted|exceeded your current quota|insufficient_quota/i.test(m)) {
-    return ["Your free allowance for this model is used up.",
-            "It resets on the provider's own clock — usually within a day. To keep working now, " +
-            "add a second provider key to .env (GROQ_API_KEY or OPENROUTER_API_KEY) and restart."];
+function explain(error) {
+  const kinds = (error.causes ?? []).map((c) => c.kind);
+  const kind = kinds[0] ?? "unknown";
+  const every = kinds.length > 1 && kinds.every((k) => k === kind);
+  const kept = "Nothing you entered has been lost.";
+  // On a public site the reader has no .env to edit and nothing to restart.
+  const owner = (local) => HOSTED ? `${kept} If it keeps happening, tell whoever runs this site: the technical detail below says what to fix.` : local;
+
+  switch (kind) {
+    case "deadline": return ["This took longer than one run is allowed, so it was stopped.",
+      `The AI model was too slow to finish in time. ${kept} Try again: it usually goes through on a second attempt. ` +
+      "If it stops here twice, switch off a source or two on the review screen."];
+    case "quota": return [every ? "Every AI model this uses has run out of its free allowance."
+                                : "The free allowance for this model is used up.",
+      (HOSTED ? "It resets on the provider's own clock, usually within a day. " + kept
+              : "It resets on the provider's own clock — usually within a day. To keep working now, " +
+                "add a second provider key to .env (GROQ_API_KEY or OPENROUTER_API_KEY) and restart.")];
+    case "rate_limited": return ["The AI model asked us to slow down.",
+      `Free allowances are counted by the minute. Wait a minute, then try again. ${kept}`];
+    case "busy": return ["The AI model is busy right now.",
+      `It was tried several times. This normally clears within a few minutes, so try again shortly. ${kept}`];
+    case "timeout": return ["The AI model did not answer.",
+      `It was asked and never replied. That is on the provider's side and usually passes. Try again. ${kept}`];
+    case "network": return ["Could not reach the AI model.",
+      HOSTED ? `The connection to the provider failed. Try again in a minute. ${kept}`
+             : "Check your internet connection, VPN or proxy, then try again."];
+    case "bad_key": return ["The AI provider refused the key this app uses.",
+      owner("Check it was copied in full and has not been revoked, then restart the server. `npm run doctor` tests each key.")];
+    case "model_missing": return ["The AI model this app is set to use no longer exists.",
+      owner("Run `npm run doctor` — it lists the models your key can use. Put one of them in .env, " +
+            "or delete the <PROVIDER>_MODEL line to use the built-in default.")];
+    case "not_chat": return ["The key this app uses cannot write code.",
+      owner("It only has access to speech or safety models. Run `npm run doctor` to see what each key can use.")];
+    case "too_large": return ["This documentation is larger than the AI model will take in one go.",
+      "Give the address of the page about listing users or members, rather than the whole reference. " +
+      "Or paste just the parts on signing in, users and activity."];
+    case "truncated": return ["The model ran out of room before it finished writing.",
+      "Go back to the review screen, switch off a source or two, then generate again."];
+    case "empty": case "bad_response": return ["The AI model answered with nothing usable.",
+      `This is a fault in the reply, not in what you entered. Try again. ${kept}`];
+    default: return ["The AI model could not be used.", owner("Run `npm run doctor` to see which key or model is at fault.")];
   }
-  if (/no chat-capable/i.test(m)) {
-    return ["One of your API keys cannot write code.",
-            "It only has access to speech or safety models. Run `npm run doctor` to see what each " +
-            "key can actually use, then set <PROVIDER>_MODEL in .env to one of the listed models."];
+}
+
+/** The same, for documentation that could not be read. */
+function explainDocs(e) {
+  const paste = "You can also copy the text of the page and use “paste it instead”.";
+  switch (e.kind) {
+    case "bad_url": return ["That does not look like a web address.", "It should start with https:// and open in your browser."];
+    case "not_found": return ["There is no page at that address.", `Open it in your browser to check it. ${paste}`];
+    case "login": return ["That page needs a login, so we cannot read it.",
+      "Sign in yourself, copy the text of the page, and use “paste it instead” below the address box."];
+    case "timeout": return ["That website did not answer.", `It may be slow or down. Try again in a minute. ${paste}`];
+    case "empty": return ["We opened that page but there was no text on it to read.",
+      `Some documentation only appears once a browser has built it. ${paste}`];
+    case "too_big": return ["That documentation is too large to read in one go.",
+      "Give the address of the page about listing users or members, or paste just the parts on signing in, users and activity."];
+    case "private": return ["That address is not on the public internet.", `This site can only open public pages. ${paste}`];
+    default: return ["We could not open that address.", `Check it opens in your browser. ${paste}`];
   }
-  if (/high demand|503|UNAVAILABLE|overload/i.test(m)) {
-    return ["The model is busy right now.",
-            "This clears on its own, usually in under a minute. It was already retried a few " +
-            "times. Try again shortly, or add a second provider key so there is somewhere to " +
-            "fall back to."];
+}
+
+/** Provider error bodies are echoed as technical detail; a key must never be. */
+function redact(text) {
+  let t = String(text ?? "");
+  for (const p of ["gemini", "nvidia", "openrouter", "cerebras", "groq"]) {
+    for (const k of keysFor(p)) if (k.length > 5) t = t.replaceAll(k, "[key]");
   }
-  if (/no longer exists|model_not_found|is gone/i.test(m)) {
-    return ["The model name in your .env has been retired by the provider.",
-            "Run `npm run doctor` — it lists the models your key can use. Put one of them in .env, " +
-            "or delete the <PROVIDER>_MODEL line to use the built-in default."];
-  }
-  if (/401|403|API key not valid|not valid/i.test(m)) {
-    return ["The API key was refused.",
-            "Check it was copied in full and has not been revoked, then restart the server."];
-  }
-  if (/accepts .* per request|refused a .*-token request|tokens per minute|Request too large/i.test(m)) {
-    return ["This API's documentation is larger than your key will accept in one request.",
-            "That is your provider's per-minute allowance, not the model's capacity. Either add " +
-            "a key with a bigger allowance (Gemini's free tier is far larger), or set " +
-            "<PROVIDER>_TPM in .env to the number the provider quotes so it can trim to fit."];
-  }
-  if (/cut off|output cap/i.test(m)) {
-    return ["The model ran out of room before it finished writing.",
-            "Go back and turn off a source or two on the review screen, then generate again."];
-  }
-  if (/fetch failed|ENOTFOUND|EAI_AGAIN|timeout/i.test(m)) {
-    return ["Could not reach the model provider.",
-            "Check your internet connection, VPN or proxy, then try again."];
-  }
-  return [null, null];
+  return t.replace(/\b(AIza[\w-]{20,}|gsk_\w{20,}|nvapi-[\w-]{20,}|sk-[\w-]{20,})/g, "[key]");
 }
 
 const SESSIONS = new Map();
@@ -147,7 +197,7 @@ async function readJson(req, limit = 8 * 1024 * 1024) {
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > limit) throw new Error("request body too large");
+    if (size > limit) throw Object.assign(new Error("request body too large"), { status: 413 });
     chunks.push(chunk);
   }
   if (!size) return {};
@@ -155,9 +205,13 @@ async function readJson(req, limit = 8 * 1024 * 1024) {
 }
 
 /**
- * Server-sent events. Generation takes tens of seconds across several model
- * calls, so the browser gets each stage as it happens instead of a spinner
- * that might equally mean "working" or "hung".
+ * Server-sent events. Generation takes minutes across several model calls, so
+ * the browser gets each stage as it happens instead of a spinner that might
+ * equally mean "working" or "hung".
+ *
+ * A comment line goes out every few seconds while a model is thinking. It keeps
+ * proxies from closing a quiet connection, and lets the browser tell "still
+ * working" from "gone": without it, silence meant both.
  */
 function sse(res) {
   res.writeHead(200, {
@@ -166,34 +220,41 @@ function sse(res) {
     Connection: "keep-alive",
     "X-Accel-Buffering": "no",
   });
-  const send = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+  const gone = new AbortController();
+  let over = false;
+  const beat = setInterval(() => { if (!over) res.write(": working\n\n"); }, HEARTBEAT_MS);
+  const finish = () => { over = true; clearInterval(beat); };
+  // Closed before we ended it: the tab was shut or the page reloaded. Stop
+  // working, because nobody will see the answer and the quota is shared.
+  res.on("close", () => { if (!over) { finish(); gone.abort(); } });
+  const send = (type, data) => { if (!over) res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`); };
+  const end = (type, data) => { if (over) return; send(type, data); finish(); res.end(); };
   return {
+    signal: gone.signal,
     log: (e) => send("log", e),
-    done: (d) => { send("done", d); res.end(); },
-    fail: (message, detail) => { send("error", { message, detail }); res.end(); },
+    done: (d) => end("done", d),
+    fail: (message, detail) => end("error", { message, detail: redact(detail) }),
+    failWith: ([plain, action], e) => end("error", {
+      message: plain, detail: `${action}\n\nTechnical detail: ${redact(e.message)}` }),
   };
 }
 
 /** Resolve the documentation for a request: a pasted URL, pasted text, or a bundled vendor. */
-async function resolveDocs({ url, vendor, text }) {
+async function resolveDocs({ url, vendor, text, signal }) {
   if (text && text.trim().length > 200) {
     return { docs: text, names: ["pasted by the user"], trust: "pasted" };
   }
   if (url) {
-    const { written, trust } = await fetchDocs(url, vendor, WRITABLE);
-    const fetched = loadBundled(WRITABLE, vendor);
-    // Locally the fetch lands beside any documentation that ships with the
-    // repo and loadBundled picks up both. When writes are diverted to /tmp
-    // they are two directories, so merge them to keep the reading identical.
-    let shipped = null;
-    if (WRITABLE !== ROOT) {
-      try { shipped = loadBundled(ROOT, vendor); } catch { /* nothing shipped */ }
-    }
-    return {
-      docs: [shipped?.text, fetched.text].filter(Boolean).join(""),
-      names: [...(shipped?.names ?? []), ...fetched.names],
-      trust, fetched: written.length,
-    };
+    // A fresh folder for every request. Two people naming their integration
+    // the same thing used to share one, and the second was handed whatever the
+    // first had fetched along with their own -- including, on a laptop, the
+    // Calendly pages that ship with this project.
+    const scratch = mkdtempSync(join(HOSTED ? "/tmp" : tmpdir(), "docs-"));
+    try {
+      const { trust, entryProblem } = await fetchDocs(url, vendor, scratch, { signal });
+      const { text: docs, names } = loadBundled(scratch, vendor);
+      return { docs, names, trust, entryProblem };
+    } finally { rmSync(scratch, { recursive: true, force: true }); }
   }
   const bundled = loadBundled(ROOT, vendor);
   return { docs: bundled.text, names: bundled.names, trust: "bundled" };
@@ -230,35 +291,51 @@ export const handler = async (req, res) => {
       const stream = sse(res);
 
       if (!availableProviders().length) {
-        return stream.fail("No AI provider key found.",
-          "Add GEMINI_API_KEY to .env and restart the server.");
+        return stream.fail("No AI provider key found.", HOSTED
+          ? "Whoever runs this site needs to add GEMINI_API_KEY in Vercel, under Settings, Environment Variables, and redeploy."
+          : "Add GEMINI_API_KEY to .env and restart the server.");
       }
 
-      let docs, names, trust;
+      const deadline = Date.now() + BUDGET_MS();
+      let docs, names, trust, entryProblem;
       try {
         stream.log({ stage: "docs", event: "start", url: body.url ?? null });
-        ({ docs, names, trust } = await resolveDocs({ url: body.url, vendor, text: body.text }));
+        ({ docs, names, trust, entryProblem } =
+          await resolveDocs({ url: body.url, vendor, text: body.text, signal: stream.signal }));
+        if (Buffer.byteLength(JSON.stringify(docs)) > MAX_DOC_BYTES) {
+          return stream.failWith(explainDocs({ kind: "too_big" }),
+            new Error(`${docs.length.toLocaleString()} characters of documentation`));
+        }
+        if (entryProblem) stream.log({ stage: "docs", event: "entry_skipped", reason: entryProblem });
         stream.log({ stage: "docs", event: "done", files: names, chars: docs.length,
                      tokensEstimate: Math.round(docs.length / 4), trust });
       } catch (e) {
-        return stream.fail("Could not read the documentation.", e.message);
+        return stream.failWith(explainDocs(e), e);
       }
 
-      const client = new Client({ preferred: body.provider });
+      const client = new Client({ preferred: body.provider, deadline, signal: stream.signal });
       const run = new BuildRun(vendor);
       let stage;
       try {
         stage = await extractSpec({ client, run, vendor, docs, onLog: stream.log });
       } catch (e) {
-        const [plain, action] = explain(e.message);
-        return stream.fail(plain ?? "The model call failed.",
-                           action ? `${action}\n\nTechnical detail: ${e.message}` : e.message);
+        return stream.failWith(explain(e), e);
       }
       if (!stage.spec) {
-        return stream.fail("The model did not return a valid spec.", stage.parseError);
+        return stream.failWith(["The AI model's summary came back garbled, twice.",
+          "This is a fault in its reply, not in the page you gave. Try again."],
+          new Error(`not valid JSON: ${stage.parseError}`));
       }
 
       const spec = stage.spec;
+      // Nothing to review means nothing to approve. Letting this through showed
+      // "It read 0 endpoints" above a button that went on to write code anyway.
+      if (!spec.endpoints.length) {
+        return stream.failWith(["We read that, but found no API in it.",
+          "It may be a product page or a guide rather than the API reference. Look for a page that lists " +
+          "addresses such as GET /users, and use that one."],
+          new Error(`no endpoints in ${names.join(", ")} (${docs.length.toLocaleString()} characters)`));
+      }
       return stream.done({
         sessionId: keepSession(docs, names, vendor, run.results, spec.vendor),
         vendor, spec,
@@ -301,8 +378,11 @@ export const handler = async (req, res) => {
       if (!target) return stream.fail(`Unknown language '${body.lang}'.`, `Use: ${Object.keys(TARGETS).join(", ")}`);
       if (!body.spec) return stream.fail("No spec supplied.", "Run the extraction step first.");
       if (!availableProviders().length) {
-        return stream.fail("No AI provider key found.", "Add GEMINI_API_KEY to .env and restart.");
+        return stream.fail("No AI provider key found.", HOSTED
+          ? "Whoever runs this site needs to add GEMINI_API_KEY in Vercel and redeploy."
+          : "Add GEMINI_API_KEY to .env and restart.");
       }
+      const deadline = Date.now() + BUDGET_MS();
 
       let spec;
       try { spec = makeSpec(body.spec); }
@@ -326,13 +406,13 @@ export const handler = async (req, res) => {
           "Read the documentation again so the code is generated from the spec you approved.");
       } else {
         try { ({ docs, names } = await resolveDocs({ vendor, text: body.text })); }
-        catch (e) { return stream.fail("Could not read the documentation.", e.message); }
+        catch (e) { return stream.failWith(explainDocs(e), e); }
       }
 
       const outDir = join(WRITABLE, "out", `${vendor}-${body.lang}`);
-      mkdirSync(outDir, { recursive: true });
+      const answers = readAnswers(body.answers, spec);
 
-      const client = new Client({ preferred: body.provider });
+      const client = new Client({ preferred: body.provider, deadline, signal: stream.signal });
       const run = new BuildRun(vendor);
       let code;
       try {
@@ -340,35 +420,51 @@ export const handler = async (req, res) => {
           client, run, spec, docs, target, vendor,
           scopes: body.scopes ?? ["seats", "meetings"],
           fields: body.fields ?? ["identity", "usage"],
-          maxRepair: Number(body.maxRepair ?? 2),
-          outDir, onLog: stream.log,
+          maxRepair: Math.min(3, Math.max(0, Number(body.maxRepair ?? 2) || 0)),
+          extra: { env: settings(spec, vendor, answers.byId), answers: answers.list },
+          onLog: stream.log,
         });
       } catch (e) {
-        const [plain, action] = explain(e.message);
-        return stream.fail(plain ?? "Writing the code failed.",
-                           action ? `${action}\n\nTechnical detail: ${e.message}` : e.message);
+        return stream.failWith(explain(e), e);
       }
       if (!Object.keys(code.files).length) {
-        // Write the evidence before pointing the user at it.
-        const rawPath = join(outDir, "codegen.raw.txt");
-        try { writeFileSync(rawPath, code.raw ?? ""); } catch { /* best effort */ }
-        return stream.fail("The model returned nothing parseable.",
-          `Its raw reply was saved to ${rawPath} — open that first. ` +
-          "If it is cut off mid-file the connector is longer than the output cap, so narrow " +
-          "the scopes on the review screen. If it looks complete, the file labels are in a " +
-          "shape the parser does not know and that is worth reporting.");
+        // Kept on disk for whoever is debugging. The person at the screen is
+        // not told a path: on the deployed site it is a folder nobody can open.
+        try {
+          mkdirSync(outDir, { recursive: true });
+          writeFileSync(join(outDir, "codegen.raw.txt"), code.raw ?? "");
+        } catch { /* best effort */ }
+        return stream.failWith(["The AI model replied, but not with code we could use.",
+          "Your choices are still here, so generate it again. If it happens twice, switch off a source " +
+          "or two on the review screen to make the job smaller."],
+          new Error(`no files found in a ${(code.raw ?? "").length.toLocaleString()}-character reply from ${code.model}`));
       }
+
+      const missingEntry = code.missing.some((p) => /run|main/.test(p));
+      const blocked = code.blocking > 0 || (missingEntry && code.missing.length > 0 && Object.keys(code.files).length > 1);
+      const folder = assemble({
+        files: code.files, spec, vendor, language: body.lang, label: session?.label ?? spec.vendor ?? vendor,
+        hosts: code.allowedHosts, answers: answers.byId, schedule: body.schedule, blocked,
+      });
+      try {
+        for (const [rel, src] of Object.entries(folder.files)) {
+          mkdirSync(dirname(join(outDir, rel)), { recursive: true });
+          writeFileSync(join(outDir, rel), src);
+        }
+      } catch { /* the browser has everything; the copy on disk is a convenience */ }
 
       return stream.done({
         vendor, language: body.lang, label: target.label,
         files: code.files,
+        folder: folder.files,           // what the download contains: the code plus the checks
+        runbook: folder.runbook,
+        missing: code.missing,
         findings: code.findings,
         blocking: code.blocking,
         repairs: code.repairs,
         coverage: code.coverage,
         allowedHosts: code.allowedHosts,
         gateEngine: target.gateEngine,
-        outDir,
         docs: names,
         usage: run.usage(),
         model: code.model,
@@ -376,7 +472,7 @@ export const handler = async (req, res) => {
         // the result screen covers the whole build, not just this half of it.
         runLog: [...(session?.stages ?? []), ...run.results],
         vendorLabel: session?.label ?? spec.vendor ?? vendor,
-        env: envTemplate(spec, vendor),
+        env: folder.env,
       });
     }
 
@@ -387,15 +483,20 @@ export const handler = async (req, res) => {
     // normalize() then reject any climb: this serves from public/ and nowhere else.
     const safe = normalize(rel).replace(/^(\.\.[/\\])+/, "");
     const file = join(WEB, safe);
-    if (!file.startsWith(WEB) || !existsSync(file)) return json(res, 404, { error: "not found" });
+    // The separator matters: "/x/public-notes" also starts with "/x/public".
+    if (!file.startsWith(WEB + sep) || !existsSync(file) || !statSync(file).isFile()) return json(res, 404, { error: "not found" });
 
     const data = await readFile(file);
     res.writeHead(200, { "Content-Type": MIME[extname(file)] ?? "application/octet-stream",
                          "Content-Length": data.length });
     return res.end(data);
   } catch (e) {
-    if (!res.headersSent) return json(res, 500, { error: e.message });
-    res.end();
+    if (res.headersSent) return res.end();
+    const status = e.status ?? (e instanceof SyntaxError ? 400 : 500);
+    // The real error goes to the log; a stranger gets a sentence, not a stack.
+    if (status === 500) console.error(`[server] ${pathname}: ${e.stack ?? e}`);
+    return json(res, status, { error: status === 413 ? "That is too much text to send at once."
+      : status === 400 ? "The request could not be read." : "Something went wrong on the server." });
   }
 };
 
@@ -432,30 +533,22 @@ function sampleFor(vendor) {
   } catch { return null; }
 }
 
-/** The .env a customer needs for the connector that was just generated. */
-function envTemplate(spec, vendor) {
-  const V = vendor.toUpperCase().replace(/-/g, "_");
-  const lines = [
-    `# ${spec.vendor} connector - environment`,
-    `# Generated by CloudEagle Integration Builder`,
-    "",
-    "# sandbox = mock vendor, no real data. production = your real tenant.",
-    "RUN_MODE=sandbox",
-    "",
-  ];
-  if (spec.auth.kind === "oauth2" || spec.auth.kind === "oauth2_client_credentials") {
-    lines.push(`${V}_CLIENT_ID=`, `${V}_CLIENT_SECRET=`, `${V}_REFRESH_TOKEN=`);
-    if (spec.auth.refresh_token_rotates) {
-      lines.push("# Refresh tokens are single-use and rotate on every refresh.");
-    }
-  } else if (spec.auth.kind === "api_key_header") {
-    lines.push(`# Sent as the '${spec.auth.header}' header.`, `${V}_API_KEY=`);
-  } else {
-    lines.push(`${V}_TOKEN=`);
+/**
+ * What the person answered on the review screen.
+ *
+ * The screen says the answers pin the code to their account. They were sent
+ * here and never read. Now they reach the model, the settings file and the
+ * stand-in, matched by id against the questions this spec actually asked.
+ */
+function readAnswers(raw, spec) {
+  const byId = {}, list = [];
+  for (const q of review.questions(spec)) {
+    const a = String(raw?.[q.id] ?? "").trim().slice(0, 500);
+    if (!a) continue;
+    byId[q.id] = a;
+    list.push({ question: q.label, answer: a });
   }
-  if (spec.auth.scopes?.length) lines.push("", `# Scopes required: ${spec.auth.scopes.join(", ")}`);
-  lines.push("", "LOOKBACK_DAYS=30", "");
-  return lines.join("\n");
+  return { byId, list };
 }
 
 // Imported by a serverless entry point, this module must not bind a port.

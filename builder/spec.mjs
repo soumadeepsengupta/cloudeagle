@@ -53,19 +53,40 @@ export function readConfidence(value) {
   return n;
 }
 
+/** Models sometimes answer a list of sentences with a list of objects. */
+const asTexts = (v) => (Array.isArray(v) ? v : v ? [v] : []).map((x) =>
+  typeof x === "string" ? x : x?.question ?? x?.text ?? x?.description ?? JSON.stringify(x)).filter(Boolean);
+
+/** {org: "string"} from any of the shapes models give: an object, names, or {name} records. */
+function asParams(v) {
+  if (!v) return {};
+  if (!Array.isArray(v)) return typeof v === "object" ? v : {};
+  return Object.fromEntries(v.map((p) =>
+    typeof p === "string" ? [p, "string"] : [p?.name ?? "", p?.type ?? "string"]).filter(([k]) => k));
+}
+
+/** What goes in front of the credential when the documentation did not say. */
+const DEFAULT_SCHEME = { bearer_token: "Bearer", oauth2: "Bearer", basic: "Basic", api_key_header: "" };
+
 export function makeSpec(raw = {}) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("the reply was not a JSON object");
+  }
+  const authKind = asEnum(AuthKind, raw.auth?.kind, AuthKind.BEARER_TOKEN);
   const a = raw.auth ?? {};
   const p = raw.pagination ?? {};
   const r = raw.rate_limit ?? {};
 
   return {
     vendor: raw.vendor ?? "unknown",
-    base_url: raw.base_url ?? "",
+    base_url: String(raw.base_url ?? ""),
     doc_url: raw.doc_url ?? "",
     auth: {
-      kind: asEnum(AuthKind, a.kind, AuthKind.BEARER_TOKEN),
+      kind: authKind,
       header: a.header ?? "Authorization",
-      scheme: a.scheme ?? "Bearer",
+      // An API key sent raw is not "Bearer <key>"; defaulting it that way made
+      // the generated connector and its stand-in agree on the wrong header.
+      scheme: a.scheme ?? DEFAULT_SCHEME[authKind],
       scopes: a.scopes ?? [],
       token_url: a.token_url ?? null,
       authorize_url: a.authorize_url ?? null,
@@ -97,18 +118,19 @@ export function makeSpec(raw = {}) {
       retry_status: Number(r.retry_status ?? 429),
       source: r.source ?? null,
     },
-    endpoints: (raw.endpoints ?? []).map((e, i) => ({
+    endpoints: (Array.isArray(raw.endpoints) ? raw.endpoints : []).filter(Boolean).map((e, i) => ({
       name: e.name ?? `endpoint_${i}`,
-      path: e.path ?? "",
-      method: (e.method ?? "GET").toUpperCase(),
-      purpose: (e.purpose ?? "metadata").toLowerCase(),
+      path: String(e.path ?? ""),
+      method: String(e.method ?? "GET").toUpperCase(),
+      purpose: String(e.purpose ?? "metadata").toLowerCase(),
       // Human-facing text for the review screen. Carried through rather than
       // regenerated, so what a person approves is what the model actually said.
       description: e.description ?? null,
       summary: e.summary ?? null,
       source: e.source ?? null,
-      items_path: e.items_path ?? "data",
-      required_params: e.required_params ?? {},
+      // Said once for the whole API is said for every endpoint.
+      items_path: e.items_path ?? p.items_path ?? "data",
+      required_params: asParams(e.required_params),
       optional_params: e.optional_params ?? [],
       scopes: e.scopes ?? [],
       // Set when an endpoint is gated behind a plan tier. Generated code must
@@ -118,9 +140,9 @@ export function makeSpec(raw = {}) {
     })),
     // Things the model could not determine. Surfaced as explicit unknowns
     // instead of being silently guessed.
-    open_questions: raw.open_questions ?? [],
+    open_questions: asTexts(raw.open_questions),
     // Vendor-specific traps worth stating out loud for the codegen stage.
-    conventions: raw.conventions ?? [],
+    conventions: asTexts(raw.conventions),
     confidence: readConfidence(raw.confidence),
   };
 }

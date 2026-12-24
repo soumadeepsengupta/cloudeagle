@@ -566,3 +566,31 @@ select { cursor:pointer; appearance:none; padding-right:40px; }
 .working i { width:7px; height:7px; border-radius:50%; background:var(--brand); animation:pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 0%,100% { opacity:.25; } 50% { opacity:1; } }
 @media (prefers-reduced-motion:reduce) { .working i { animation:none; opacity:.85; } }
+
+/* ------------------------------------------------------------ small fixes */
+/* Labels on the code panel sit on a dark surface in both themes. */
+.machine .bar .btn { color:#CBD5E1; }
+.machine .bar .btn:hover { color:#fff; }
+
+/* A phone gets one column and nothing wider than itself. */
+@media (max-width:700px){
+  .topbar { padding-left:20px; padding-right:20px; }
+  .topbar .sep, .topbar .product { display:none; }
+  .stepper, .established { padding-left:20px; padding-right:20px; }
+  .btn.paste { white-space:normal; text-align:left; height:auto; }
+  .work, .col, .col > *, .choice > span, .claim, .task > div, .record .what { min-width:0; }
+  .choice .m, .claim cite, .live li, .record .meta, table.data td, table.data td.mono { overflow-wrap:anywhere; }
+  .choice { grid-template-columns:auto 1fr; }
+  .choice .side { grid-column:2; justify-self:start; }
+  .record .row { grid-template-columns:auto 1fr; }
+  .record .meta { grid-column:2; text-align:left; }
+  .filebar button { max-width:100%; overflow-wrap:anywhere; }
+  .machine pre, .task pre { overflow-x:auto; }
+  .actions .inner { flex-wrap:wrap; }
+  .actions .inner { gap:8px; padding-top:10px; padding-bottom:10px; }
+  .actions .state { order:-1; flex-basis:100%; flex-direction:row; justify-content:space-between; margin:0; }
+  .actions .btn { flex:1; justify-content:center; padding-left:12px; padding-right:12px; }
+  .actions .btn.quiet:not(:only-of-type):first-child { flex:0 0 auto; }
+  section { min-width:0; }
+  .b { overflow-x:auto; }
+}

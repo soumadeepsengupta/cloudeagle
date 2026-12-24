@@ -43,9 +43,13 @@ export function facts(spec) {
   out.push({
     key: "rate",
     title: "How hard you may hit it",
-    body: `${spec.rate_limit.requests} requests per ${spec.rate_limit.window_seconds} seconds ` +
-          `per ${spec.rate_limit.scope}. We slow ourselves down automatically and wait exactly ` +
-          `as long as the vendor asks before trying again.`,
+    // Not every reference states a number. "null requests per 60 seconds" is
+    // what this said when it did not, on the one screen that must be right.
+    body: (spec.rate_limit.requests
+      ? `${spec.rate_limit.requests} requests per ${spec.rate_limit.window_seconds} seconds ` +
+        `per ${spec.rate_limit.scope}. `
+      : "The documentation it read does not state a limit. ") +
+      "We slow ourselves down automatically and wait as long as the vendor asks before trying again.",
     source: spec.rate_limit.source ?? null,
     tone: "plain",
   });

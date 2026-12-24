@@ -16,13 +16,19 @@ const CRC_TABLE = (() => {
   return table;
 })();
 
+/** Today, as ZIP stores it. Left at zero, some unzip tools report a broken date. */
+const DOS_DATE = (() => {
+  const d = new Date();
+  return ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+})();
+
 function crc32(bytes) {
   let c = 0xFFFFFFFF;
   for (const b of bytes) c = CRC_TABLE[(c ^ b) & 0xFF] ^ (c >>> 8);
   return (c ^ 0xFFFFFFFF) >>> 0;
 }
 
-/** files: { "path/name": "text contents" } */
+/** files: { "path/name": "text contents" }. Names are UTF-8 and flagged as such. */
 export function makeZip(files) {
   const encoder = new TextEncoder();
   const entries = Object.entries(files).map(([name, text]) => {
@@ -38,6 +44,8 @@ export function makeZip(files) {
     const local = new DataView(new ArrayBuffer(30));
     local.setUint32(0, 0x04034b50, true);   // local file header
     local.setUint16(4, 20, true);           // version needed
+    local.setUint16(6, 0x0800, true);       // names are UTF-8
+    local.setUint16(12, DOS_DATE, true);
     local.setUint32(14, e.crc, true);
     local.setUint32(18, e.data.length, true);
     local.setUint32(22, e.data.length, true);
@@ -48,6 +56,8 @@ export function makeZip(files) {
     dir.setUint32(0, 0x02014b50, true);     // central directory header
     dir.setUint16(4, 20, true);
     dir.setUint16(6, 20, true);
+    dir.setUint16(8, 0x0800, true);
+    dir.setUint16(14, DOS_DATE, true);
     dir.setUint32(16, e.crc, true);
     dir.setUint32(20, e.data.length, true);
     dir.setUint32(24, e.data.length, true);
@@ -75,6 +85,11 @@ export function downloadZip(filename, files) {
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
+  // In the page while clicked, and kept a minute: Safari and older Firefox
+  // ignore a detached link, and Safari can still be reading after two seconds.
+  a.style.display = "none";
+  document.body.append(a);
   a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }

@@ -219,9 +219,18 @@ export function Actions({ back, backLabel = "Back", state } = {}, ...children) {
 /** Progress, one line per real event. */
 export function Live() {
   const list = h("ol", null);
-  const working = h("div", { class: "working" }, h("i", null), " working");
-  const el = h("div", { class: "live" }, list, working);
-  let count = 0;
+  const clock = h("span", null, "working");
+  const working = h("div", { class: "working" }, h("i", null), " ", clock);
+  const el = h("div", { class: "live", role: "status", "aria-live": "polite" }, list, working);
+  let count = 0, timer = null;
+
+  /** Elapsed time and nothing more: there is no honest percentage to show. */
+  const tick = (since) => {
+    const s = Math.round((Date.now() - since) / 1000);
+    clock.textContent = `working · ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`
+      + (s >= 90 ? " · slower than usual, but nothing has failed" : "");
+  };
+  clock.setAttribute("aria-hidden", "true");   // a clock read aloud every second is noise
 
   const sync = (busy) => {
     el.hidden = !count && !busy;
@@ -236,10 +245,14 @@ export function Live() {
       count++;
       list.append(h("li", { class: line.tone ?? "" },
         h("span", { class: "m" }, line.tone === "er" ? "✕" : line.tone === "hi" ? "✓" : "·"),
-        h("span", null, line.text)));
+        h("span", { style: { whiteSpace: "pre-line" } }, line.text)));
       sync(!working.hidden);
     },
     clear() { fill(list); count = 0; sync(false); },
-    setBusy(busy) { sync(busy); },
+    setBusy(busy) {
+      clearInterval(timer);
+      if (busy) { const since = Date.now(); tick(since); timer = setInterval(() => tick(since), 1000); }
+      sync(busy);
+    },
   };
 }

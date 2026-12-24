@@ -25,12 +25,14 @@ const AUTH = {
   basic: () => "A username and password sent on every request.",
 };
 
-export function ScreenReview({ data, onContinue, onBack, onChange }) {
+export function ScreenReview({ data, onContinue, onBack, onChange, chosen = null }) {
   const { spec, review, docs, passed, model, seconds, tokensIn } = data;
 
-  const scopes = new Set(review.scopes.filter((s) => s.defaultOn).map((s) => s.id));
-  const fields = new Set(review.fields.filter((f) => f.defaultOn).map((f) => f.id));
-  const answers = {};
+  // Coming back from the next step shows what was decided, not the defaults.
+  const scopes = new Set(chosen?.scopes ?? review.scopes.filter((s) => s.defaultOn).map((s) => s.id));
+  const fields = new Set(chosen?.fields ?? review.fields.filter((f) => f.defaultOn).map((f) => f.id));
+  const answers = { ...chosen?.answers };
+  const save = () => onChange?.({ scopes: [...scopes], fields: [...fields], answers });
 
   // The gate is `passed`, decided on the server and failing closed. The screen
   // reports where that landed in words and never shows the model's own score:
@@ -54,7 +56,10 @@ export function ScreenReview({ data, onContinue, onBack, onChange }) {
           q ? `, and it stopped at ${q} question${q === 1 ? "" : "s"} rather than guessing.`
             : ", and found nothing ambiguous.",
           passed ? " Read the claims below before you continue."
-                 : " Nothing here is vouched for except the claims below."))),
+                 : " Nothing here is vouched for except the claims below."),
+        // The checks on the reading itself. They were run and never shown.
+        when(data.problems?.length > 0, () => h("p", null, "What looks wrong: ",
+          data.problems.map(plainProblem).join(" "))))),
     h("div", { class: "provenance" },
       h("span", null, model),
       h("span", null, `${(tokensIn ?? 0).toLocaleString()} tokens, one prompt`),
@@ -81,6 +86,7 @@ export function ScreenReview({ data, onContinue, onBack, onChange }) {
       onclick: () => {
         if (locked) return;
         set.has(item.id) ? set.delete(item.id) : set.add(item.id);
+        save();
         btn.setAttribute("aria-pressed", String(set.has(item.id)));
         refresh();
       },
@@ -179,13 +185,13 @@ export function ScreenReview({ data, onContinue, onBack, onChange }) {
         ...review.questions.map((qn) => {
           const control = qn.free
             ? h("input", {
-                type: "text", placeholder: "Leave blank to keep it open",
-                oninput: (e) => { answers[qn.id] = e.target.value; refresh(); },
+                type: "text", placeholder: "Leave blank to keep it open", value: answers[qn.id] ?? "",
+                oninput: (e) => { answers[qn.id] = e.target.value; save(); refresh(); },
               })
             : h("span", { class: "selectwrap" },
-                h("select", { onchange: (e) => { answers[qn.id] = e.target.value; refresh(); } },
+                h("select", { onchange: (e) => { answers[qn.id] = e.target.value; save(); refresh(); } },
                   h("option", { value: "" }, "Choose"),
-                  ...qn.options.map((o) => h("option", { value: o }, o))));
+                  ...qn.options.map((o) => h("option", { value: o, selected: answers[qn.id] === o }, o))));
           return h("label", { class: "field", style: { marginTop: "18px" } },
             h("span", { class: "lab" }, qn.label), control,
             h("span", { class: "hint" }, qn.because));
@@ -196,7 +202,7 @@ export function ScreenReview({ data, onContinue, onBack, onChange }) {
     h("button", {
       class: "btn cta",
       onclick: () => {
-        onChange?.({ scopes: [...scopes], fields: [...fields], answers });
+        save();
         onContinue();
       },
     }, CheckIcon(), h("span", null, "Confirm and choose a language")));
@@ -212,4 +218,14 @@ export function ScreenReview({ data, onContinue, onBack, onChange }) {
 
   refresh();
   return { el };
+}
+
+/** The structural checks, in the reader's words. */
+function plainProblem(p) {
+  if (/user source/.test(p)) return "It found no way to list the people in an account, so there would be nobody to report on.";
+  if (/next-token/.test(p)) return "It could not work out how to ask for the next page of results, so a long list may stop early.";
+  if (/https/.test(p)) return "It did not find a secure web address for this API.";
+  if (/token_url/.test(p)) return "It did not find where to renew access.";
+  if (/root-relative/.test(p)) return "One of the API addresses it wrote down is incomplete.";
+  return `${p}.`;
 }

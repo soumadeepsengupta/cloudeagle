@@ -1,6 +1,7 @@
 .env
 node_modules/
 out/
+tmp/
 *.log
 shots/
 .vercel/

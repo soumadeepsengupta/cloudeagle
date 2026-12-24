@@ -17,7 +17,7 @@ import { join, dirname } from "node:path";
 import * as gates from "./gates.mjs";
 import { CODEGEN_SYSTEM, buildUserPrompt } from "./codegen.mjs";
 import { Stage, chain, fits, availableProviders, PROVIDERS } from "./models.mjs";
-import { SPEC_EXTRACT_SYSTEM, parseFiles, stageResult, stripFence } from "./pipeline.mjs";
+import { SPEC_EXTRACT_SYSTEM, parseFiles, readJsonReply, stageResult } from "./pipeline.mjs";
 import { makeSpec, validate } from "./spec.mjs";
 
 export const SPEC_CONFIDENCE_FLOOR = 0.7;
@@ -54,13 +54,26 @@ export function providerReport(preferred, docTokens) {
 export async function extractSpec({ client, run, vendor, docs, onLog = () => {} }) {
   onLog({ stage: "spec", event: "start" });
   const t0 = Date.now();
-  const res = await client.complete(
-    Stage.SPEC_EXTRACT, SPEC_EXTRACT_SYSTEM,
-    `Vendor: ${vendor}\n\nProduce the IntegrationSpec JSON for this API.`, docs);
+  const ask = `Vendor: ${vendor}\n\nProduce the IntegrationSpec JSON for this API.`;
+  let res = await client.complete(Stage.SPEC_EXTRACT, SPEC_EXTRACT_SYSTEM, ask, docs);
 
   let spec = null, parseError = null;
-  try { spec = makeSpec(JSON.parse(stripFence(res.text))); }
-  catch (e) { parseError = e.message; }
+  const read = () => {
+    try { spec = makeSpec(readJsonReply(res.text)); parseError = null; }
+    catch (e) { parseError = e.message; }
+  };
+  read();
+  // One malformed reply is common and a second in a row is not. Asking again
+  // costs seconds; sending the person back to the start costs them the run.
+  if (!spec) {
+    onLog({ stage: "spec", event: "retry", message: parseError });
+    try {
+      res = await client.complete(Stage.SPEC_EXTRACT, SPEC_EXTRACT_SYSTEM,
+        `${ask}\n\nA previous reply could not be read as JSON (${parseError}). ` +
+        "Reply with one complete JSON object and nothing else.", docs);
+      read();
+    } catch (e) { parseError = `${parseError}; asking again failed: ${e.message.split("\n")[0]}`; }
+  }
 
   const seconds = (Date.now() - t0) / 1000;
   if (res.trimmedDocs) {
@@ -105,13 +118,13 @@ export async function extractSpec({ client, run, vendor, docs, onLog = () => {} 
  * is worth writing anything to disk.
  */
 export async function generateCode({
-  client, run, spec, docs, target, vendor, scopes, fields,
+  client, run, spec, docs, target, vendor, scopes, fields, extra = {},
   maxRepair = 2, outDir = null, onLog = () => {},
 }) {
   onLog({ stage: "codegen", event: "start" });
   let t0 = Date.now();
   const res = await client.complete(Stage.CODEGEN, CODEGEN_SYSTEM,
-    buildUserPrompt(JSON.stringify(spec, null, 2), target, vendor, scopes, fields), docs);
+    buildUserPrompt(JSON.stringify(spec, null, 2), target, vendor, scopes, fields, extra), docs);
 
   let files = parseFiles(res.text);
   run.add(stageResult("codegen", Object.keys(files).length > 0,
@@ -162,15 +175,27 @@ export async function generateCode({
             coverage: gates.coverage(files), summary: gates.summarise(findings) });
     if (!blockers.length || attempt === maxRepair) break;
 
-    onLog({ stage: "repair", event: "start", attempt: attempt + 1, blocking: blockers.length });
+    onLog({ stage: "repair", event: "start", attempt: attempt + 1, blocking: blockers.length,
+            findings: blockers.slice(0, 3).map((f) => ({ file: f.file, line: f.line, message: f.message })) });
     t0 = Date.now();
     const findingText = blockers.map((f) => `- ${f.file}:${f.line} [${f.rule}] ${f.message}`).join("\n");
     const current = Object.entries(files)
       .map(([p, s]) => `### FILE: ${p}\n\`\`\`\n${s}\n\`\`\``).join("\n");
-    const rep = await client.complete(Stage.REPAIR, CODEGEN_SYSTEM,
+    let rep;
+    try {
+      rep = await client.complete(Stage.REPAIR, CODEGEN_SYSTEM,
       "Your previous output failed these automated checks. Return the COMPLETE " +
       "corrected files — every file you change, in full, in the same ### FILE: " +
       `format. Do not explain.\n\nFINDINGS:\n${findingText}\n\nCURRENT FILES:\n${current}`);
+    } catch (e) {
+      // The code exists and its faults are known. Losing both because the model
+      // went quiet during the correction would throw away the finished part.
+      if (e.kind === "cancelled") throw e;
+      run.add(stageResult(`repair_${attempt + 1}`, false,
+        "could not reach a model to correct it", 0, 0, (Date.now() - t0) / 1000, "none"));
+      onLog({ stage: "repair", event: "unavailable", attempt: attempt + 1 });
+      break;
+    }
     const fixed = parseFiles(rep.text);
     run.add(stageResult(`repair_${attempt + 1}`, Object.keys(fixed).length > 0,
       `${Object.keys(fixed).length} files rewritten`, rep.tokensIn, rep.tokensOut,
@@ -195,6 +220,10 @@ export async function generateCode({
 
   return {
     files, raw: res.text, findings, repairs,
+    // Named so the screen can say so: a connector with no entry point passes
+    // every rule about the code it does have.
+    missing: target.layout.map((p) => p.replace("{pkg}", vendor.toLowerCase()))
+      .filter((p) => !/\.env\.example$|README\.md$|package\.json$/.test(p) && !files[p]),
     blocking: gates.blocking(findings).length,
     coverage: gates.coverage(files),
     allowedHosts: [...allowedHosts].sort(),

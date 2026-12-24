@@ -8,7 +8,7 @@
  * *sandbox result* (evidence), never raw generated code they will not read.
  */
 import { PROVIDERS, Stage, chain, fits, keysFor, pick, availableProviders, requestLimitFor } from "./models.mjs";
-import { RETRYABLE, backoffMs, chooseModel, isBadKey, isModelMissing, isQuotaExhausted, isTooLarge, listModels, parseTokenLimit, sleep } from "./resilience.mjs";
+import { RETRYABLE, backoffMs, chooseModel, isBadKey, isModelMissing, isQuotaExhausted, isTooLarge, listModels, parseTokenLimit, perMinuteWaitMs, sleep, tokenAllowance } from "./resilience.mjs";
 
 /**
  * Request-size limits a provider told us about at runtime, by provider name.
@@ -30,6 +30,27 @@ const maxAttempts = () => {
   const n = Number(process.env.AI_MAX_ATTEMPTS);
   return Number.isFinite(n) && n >= 0 ? n : 3;
 };
+
+/** Less than this left on the clock and a model call cannot usefully finish. */
+const MIN_CALL_MS = 8_000;
+
+/**
+ * Every provider failed, and why, in a form code can act on.
+ *
+ * `message` stays the long technical account. `causes` holds one entry per
+ * provider in the order they were tried, so the caller can explain what
+ * happened without pattern-matching English -- which is how a rejected API key
+ * came to be reported as "the model is busy": the advice printed at the end of
+ * every message contained the word "unavailable".
+ */
+export class ProviderFailure extends Error {
+  constructor(message, causes = []) {
+    super(message);
+    this.name = "ProviderFailure";
+    this.causes = causes;
+    this.kind = causes[0]?.kind ?? "unknown";
+  }
+}
 
 export const SPEC_EXTRACT_SYSTEM = `You convert SaaS API documentation into a strict JSON IntegrationSpec.
 
@@ -108,10 +129,33 @@ export const stageResult = (stage, ok, detail = "", tokensIn = 0, tokensOut = 0,
  * docs is confidently wrong, which is the failure this system exists to stop.
  */
 export class Client {
-  constructor({ dryRun = false, preferred = null } = {}) {
+  /**
+   * @param deadline epoch ms after which no new work may start. A deployed
+   *                 function is killed at a fixed age with nothing sent to the
+   *                 browser, so the client has to stop first and say so.
+   * @param signal   aborts everything when the person has gone away, so an
+   *                 abandoned tab does not keep spending the quota.
+   */
+  constructor({ dryRun = false, preferred = null, deadline = null, signal = null } = {}) {
     this.preferred = preferred;
+    this.deadline = deadline;
+    this.signal = signal;
     this.chain = chain(preferred).filter((p) => availableProviders().includes(p));
     this.dryRun = dryRun || this.chain.length === 0;
+  }
+
+  /** Milliseconds left before the deadline. */
+  get left() { return this.deadline ? this.deadline - Date.now() : Infinity; }
+
+  #checkpoint(errors, causes) {
+    if (this.signal?.aborted) {
+      throw new ProviderFailure("cancelled: the browser closed the connection", [{ kind: "cancelled" }]);
+    }
+    if (this.left < MIN_CALL_MS) {
+      throw new ProviderFailure(
+        "out of time: the run reached its time limit before a model finished\n  " + errors.join("\n  "),
+        [{ kind: "deadline" }, ...causes]);
+    }
   }
 
   async complete(stage, system, user, docContext = "", { trimmed = false } = {}) {
@@ -119,11 +163,14 @@ export class Client {
 
     const docTokens = Math.round(docContext.length / 4);
     const errors = [];
+    const causes = [];
     let sizeRefusals = 0, attempted = 0;
 
     for (const name of this.chain) {
       attempted++;
+      this.#checkpoint(errors, causes);
       const choice = pick(stage, name);
+      const blame = (kind) => causes.push({ provider: name, kind });
 
       // A per-request cap is not the context window. A free tier often serves
       // a 131k-context model behind an 8k-per-minute cap, and the cap is what
@@ -134,12 +181,14 @@ export class Client {
       if (limit && promptTokens > limit) {
         errors.push(`${name}: this request is ~${promptTokens.toLocaleString()} tokens but ` +
                     `this key accepts ${limit.toLocaleString()} per request`);
+        blame("too_large");
         sizeRefusals++;
         continue;
       }
 
       if (choice.needsFullDocs && docContext && !fits(name, docTokens)) {
         errors.push(`${name}: doc needs ~${docTokens.toLocaleString()} tokens, window is ${choice.provider.contextTokens.toLocaleString()}`);
+        blame("too_large");
         continue;
       }
       const messages = [{ role: "system", content: system }];
@@ -148,7 +197,8 @@ export class Client {
 
       // Per provider: retry what is transient, re-point what is merely renamed,
       // and only then give up on this provider and try the next.
-      let res = null, model = choice.model, gaveUp = false;
+      let res = null, raw = "", model = choice.model, gaveUp = false, kind = "http";
+      let dropped = 0, waitedForMinute = false;
 
       // Several keys for one provider are tried before the chain drops to the
       // next provider: a second key of the same model is a far better answer
@@ -165,6 +215,11 @@ export class Client {
 
       const attempts = maxAttempts();
       for (let attempt = 0; attempt <= attempts && !gaveUp; attempt++) {
+        this.#checkpoint(errors, causes);
+        const callMs = Math.min(choice.timeoutMs, this.left);
+        const signals = [AbortSignal.timeout(callMs)];
+        if (this.signal) signals.push(this.signal);
+        const effort = process.env[`${name.toUpperCase()}_REASONING_EFFORT`]?.trim();
         try {
           res = await fetch(`${choice.provider.baseUrl}/chat/completions`, {
             method: "POST",
@@ -175,18 +230,33 @@ export class Client {
             body: JSON.stringify({
               model, max_tokens: choice.maxTokens,
               temperature: choice.temperature, messages,
+              ...(effort ? { reasoning_effort: effort } : {}),
             }),
-            signal: AbortSignal.timeout(300_000),
+            signal: AbortSignal.any(signals),
           });
+          // Read the body inside the same try: a connection that drops half way
+          // through the reply is the same failure as one that never opened.
+          raw = await res.text();
         } catch (e) {
-          errors.push(`${choice.provider.name}/${model}: ${e.message}`);
           res = null;
+          this.#checkpoint(errors, causes);          // cancelled, or out of time
+          const timedOut = e.name === "TimeoutError" || e.name === "AbortError";
+          kind = timedOut ? "timeout" : "network";
+          errors.push(`${choice.provider.name}/${model}: ` + (timedOut
+            ? `no answer after ${Math.round(callMs / 1000)}s` : e.message));
+          console.warn(`[pipeline] ${name}: ${timedOut ? `no answer after ${Math.round(callMs / 1000)}s` : "connection failed"}`);
+          // One more go if there is room for a full attempt. A second hang in a
+          // row is the provider's state, not bad luck, so it is not repeated.
+          if (dropped++ < 1 && this.left > (timedOut ? choice.timeoutMs : MIN_CALL_MS)) {
+            if (!timedOut) await sleep(500);
+            continue;
+          }
           break;
         }
 
         if (res.ok) break;
 
-        const body = (await res.text()).slice(0, 300);
+        const body = raw.slice(0, 300);
 
         // A renamed or retired model. Ask the provider what it serves now
         // rather than making the user edit a config to follow a vendor.
@@ -205,7 +275,9 @@ export class Client {
               `${available.length} model(s) this key serves are chat-capable ` +
               `(they are speech, guard or embedding models). ` +
               "Run `npm run doctor` to see the full list.");
+            kind = "not_chat";
           } catch (e) {
+            kind = "model_missing";
             errors.push(`${choice.provider.name}: ${model} is gone and listing models failed (${e.message})`);
           }
           gaveUp = true;
@@ -220,6 +292,20 @@ export class Client {
           errors.push(`${choice.provider.name}: refused a ~${Math.round((system.length + user.length + docContext.length) / 4).toLocaleString()}-token request` +
                       (named ? `; it accepts ${named.toLocaleString()}` : ""));
           sizeRefusals++;
+          kind = "too_large";
+          gaveUp = true;
+          break;
+        }
+
+        // A free tier's per-minute token allowance, reported as a spent quota.
+        // If this prompt is bigger than the whole allowance no wait will help.
+        const allowance = res.status === 429 ? tokenAllowance(raw) : null;
+        if (allowance && promptTokens > allowance) {
+          LEARNED_LIMITS.set(name, allowance);
+          errors.push(`${choice.provider.name}: refused a ~${promptTokens.toLocaleString()}-token request; ` +
+                      `it accepts ${allowance.toLocaleString()}`);
+          sizeRefusals++;
+          kind = "too_large";
           gaveUp = true;
           break;
         }
@@ -230,6 +316,16 @@ export class Client {
           // A fresh key has its own allowance, so this is not a retry of the
           // same request -- it costs nothing from the attempt budget.
           if (nextKey("is out of quota")) { attempt--; continue; }
+          // Same wording as a spent day, but it clears within the minute.
+          const minute = perMinuteWaitMs(raw);
+          if (minute && !waitedForMinute && this.left > minute + choice.timeoutMs / 2) {
+            waitedForMinute = true;
+            console.warn(`[pipeline] ${name}: per-minute limit, waiting ${Math.round(minute / 1000)}s`);
+            await sleep(minute);
+            attempt--;
+            continue;
+          }
+          kind = minute ? "rate_limited" : "quota";
           errors.push(`${choice.provider.name}: quota exhausted for ` +
                       (keys.length > 1 ? `all ${keys.length} keys` : "this key") +
                       " — wait for the window to reset or use another provider");
@@ -243,14 +339,27 @@ export class Client {
           errors.push(`${choice.provider.name}: ${res.status} — ` +
                       (keys.length > 1 ? `none of the ${keys.length} keys were accepted` : "the key was not accepted") +
                       ". Check it with `npm run doctor`.");
+          kind = "bad_key";
           gaveUp = true;
           break;
         }
+
+        // Being told to slow down applies to the key, not the model. Another key
+        // answers now; waiting on this one does not.
+        if (res.status === 429 && nextKey("is rate-limited")) { attempt--; continue; }
+
+        kind = res.status === 429 ? "rate_limited"
+             : RETRYABLE.has(res.status) ? "busy" : "http";
 
         // Transient: the same request is likely to work shortly. Overloaded
         // primaries are the common case and they clear in seconds.
         if (RETRYABLE.has(res.status) && attempt < attempts) {
           const wait = backoffMs(attempt, res.headers.get("retry-after"));
+          if (wait + MIN_CALL_MS > this.left) {
+            errors.push(`${choice.provider.name}/${model}: ${res.status}, and no time left to retry`);
+            gaveUp = true;
+            break;
+          }
           console.warn(`[pipeline] ${choice.provider.name} returned ${res.status}; ` +
                        `retrying in ${Math.round(wait / 1000)}s ` +
                        `(attempt ${attempt + 1} of ${attempts})`);
@@ -263,11 +372,20 @@ export class Client {
       }
 
       if (!res || !res.ok) {
-        console.warn(`[pipeline] ${choice.provider.name} unavailable, failing over`);
+        console.warn(`[pipeline] ${choice.provider.name} unavailable (${kind}), failing over`);
+        blame(kind);
         continue;
       }
 
-      const data = await res.json();
+      // A 200 is not a promise of JSON: gateways answer 200 with an HTML error
+      // page, and that used to escape as a raw SyntaxError.
+      let data;
+      try { data = JSON.parse(raw); }
+      catch {
+        errors.push(`${choice.label}: answered 200 with something that is not JSON`);
+        blame("bad_response");
+        continue;
+      }
       const top = data.choices?.[0] ?? {};
       const msg = top.message ?? {};
       // Reasoning models on OpenAI-compatible endpoints sometimes return their
@@ -279,6 +397,7 @@ export class Client {
         errors.push(`${choice.label}: the model returned only reasoning ` +
                     `(${reasoning.length} chars) and no answer`);
         console.warn(`[pipeline] ${choice.label}: reasoning only, failing over`);
+        blame("empty");
         continue;
       }
       // finish_reason was previously ignored, which made a truncated reply
@@ -295,6 +414,7 @@ export class Client {
           : "the reply came back empty";
         errors.push(`${choice.label}: ${why}`);
         console.warn(`[pipeline] ${choice.label}: ${why}, failing over`);
+        blame(truncated ? "truncated" : "empty");
         continue;
       }
       return {
@@ -327,7 +447,7 @@ export class Client {
 
     // Every provider is exhausted. The message has to be actionable, because
     // the most common cause is a model name the vendor has since retired.
-    throw new Error(
+    throw new ProviderFailure(
       "every provider failed:\n  " + errors.join("\n  ") +
       "\n\nIf a provider reports that the model is unavailable, the model name has " +
       "moved on. Set the override in .env (for example GEMINI_MODEL=gemini-3.8-flash) " +
@@ -336,7 +456,7 @@ export class Client {
       "narrow the scopes on the review screen, or raise the cap for that stage." +
       "\nIf a provider refused the request size, that is its per-minute cap, not " +
       "the model's context window. Set <PROVIDER>_TPM in .env to the number it " +
-      "quotes, or use a provider with a larger allowance.");
+      "quotes, or use a provider with a larger allowance.", causes);
   }
 }
 
@@ -350,7 +470,19 @@ export function stripFence(s) {
   return t.trim();
 }
 
-/** Split a codegen response on its `### FILE:` markers. */
+/**
+ * Read a JSON object out of a reply that may have prose or a fence around it.
+ * Throws the parser's own error when there is no complete object to read.
+ */
+export function readJsonReply(text) {
+  const t = stripFence(text);
+  try { return JSON.parse(t); } catch (e) {
+    const a = t.indexOf("{"), b = t.lastIndexOf("}");
+    if (a > -1 && b > a) { try { return JSON.parse(t.slice(a, b + 1)); } catch { /* report the first error */ } }
+    throw e;
+  }
+}
+
 /**
  * Pull a set of files out of a model's reply.
  *
@@ -376,6 +508,10 @@ function clean(files) {
   for (const [rawPath, body] of Object.entries(files)) {
     const path = rawPath.replace(/^[`'"*\s]+|[`'"*\s:]+$/g, "").replace(/^\.\//, "");
     if (!path || !/[./]/.test(path)) continue;        // not a filename
+    // The path is model output that becomes a location on disk, here and on the
+    // customer's machine when they unzip. "../../server.mjs" is not a file in
+    // this connector, whatever the reply says.
+    if (/^([a-zA-Z]:)?[\\/]/.test(path) || path.split(/[\\/]/).includes("..") || path.includes("\0")) continue;
     if (!body || !body.trim()) continue;
     out[path] = body.replace(/\s+$/, "") + "\n";
   }

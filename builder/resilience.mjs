@@ -158,3 +158,28 @@ export function isBadKey(status, body = "") {
   // the key, and swapping keys will not help.
   return !/\bmodel\b/i.test(body);
 }
+
+/**
+ * Seconds a provider asks us to wait, when the limit is a PER-MINUTE one.
+ *
+ * Gemini words a per-minute cap and a spent daily allowance identically
+ * ("You exceeded your current quota") and only the structured part of the body
+ * tells them apart. Treating the first as the second told people to come back
+ * tomorrow for something that clears in half a minute.
+ */
+export function perMinuteWaitMs(body = "") {
+  if (!/PerMinute/i.test(body) || /PerDay/i.test(body)) return null;
+  const m = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/.exec(body) ?? /retry in (\d+(?:\.\d+)?)\s*s/i.exec(body);
+  const s = m ? Number(m[1]) : 30;
+  return Number.isFinite(s) && s <= 70 ? Math.ceil(s * 1000) + 500 : null;
+}
+
+/**
+ * The per-minute allowance itself, when it is an input-token cap this prompt
+ * can never fit under. Waiting will not help: the request is simply too big.
+ */
+export function tokenAllowance(body = "") {
+  if (!/input_token|InputTokens/i.test(body)) return null;
+  const m = /(?:limit|quotaValue)"?\s*:\s*"?(\d+)/i.exec(body);
+  return m ? Number(m[1]) : null;
+}

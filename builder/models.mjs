@@ -150,7 +150,7 @@ export function pick(stage, providerName) {
   // <NAME>_MODEL overrides the routed model for any provider, matching
   // <NAME>_BASE_URL. Vendors retire model names on their own schedule, and a
   // user should be able to follow that without editing the source.
-  const override = process.env[`${providerName.toUpperCase()}_MODEL`] || null;
+  const override = modelOverride(providerName);
   const model = override || MODELS[providerName][stage];
   // Never ask for more output than the provider will issue.
   const capped = Math.min(maxTokens, provider.maxOutputTokens ?? maxTokens);
@@ -158,7 +158,41 @@ export function pick(stage, providerName) {
   // otherwise read as "nvidia/nvidia/nemotron-…" in every log line.
   const label = model.startsWith(`${provider.name}/`) ? model : `${provider.name}/${model}`;
   return { provider: { ...provider, baseUrl: baseUrlFor(providerName) },
-           model, maxTokens: capped, temperature, needsFullDocs, label };
+           model, maxTokens: capped, temperature, needsFullDocs, label,
+           timeoutMs: timeoutFor(stage) };
+}
+
+/**
+ * <NAME>_MODEL, cleaned up.
+ *
+ * The deployed app had this value pasted into the dashboard box several times
+ * over, one per line. The whole block was sent as the model name, every call
+ * was refused, and every call then spent an extra round trip looking for a
+ * replacement. A model ID never contains whitespace, so the first one in the
+ * box is what was meant.
+ */
+function modelOverride(name) {
+  const raw = process.env[`${name.toUpperCase()}_MODEL`] ?? "";
+  return raw.split(/\s+/).filter(Boolean)[0]?.replace(/^["']|["']$/g, "") || null;
+}
+
+/**
+ * How long one model call may take before it is treated as hung.
+ *
+ * This was a flat 300 seconds, longer than the whole request is allowed to
+ * live once deployed -- so a stalled call was never given up on, the chain
+ * never moved, and the platform killed the function with nothing said to the
+ * person waiting. Reading is quick; writing nine files genuinely is not.
+ */
+const STAGE_TIMEOUT_MS = {
+  [Stage.SPEC_EXTRACT]: 90_000,
+  [Stage.CODEGEN]: 200_000,
+  [Stage.REPAIR]: 120_000,
+  [Stage.REVIEW]: 60_000,
+};
+function timeoutFor(stage) {
+  const env = Number(process.env.AI_TIMEOUT_MS);
+  return Number.isFinite(env) && env > 0 ? env : STAGE_TIMEOUT_MS[stage];
 }
 
 /**

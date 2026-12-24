@@ -9,15 +9,21 @@ import { Actions, CheckIcon, DownloadIcon, FileIcon, Head, Notice, RocketIcon, S
          Verdict } from "../chrome.mjs";
 import { downloadZip } from "../zip.mjs";
 
-export function ScreenResult({ data, onRestart }) {
+export function ScreenResult({ data, onRestart, onRetry }) {
   const files = { ".env": data.env, ...data.files };
   const names = Object.keys(files);
   let active = names[0];
 
-  const blocked = data.blocking > 0;
+  // A connector with no entry point passes every rule about the code it has.
+  const incomplete = (data.missing ?? []).length > 0 && Object.keys(data.files).length > 1
+    && data.missing.some((p) => /run|main/.test(p));
+  const blocked = data.blocking > 0 || incomplete;
   const label = data.vendorLabel ?? data.vendor;
   const total = (data.runLog ?? []).reduce((n, s) => n + (Number(s.seconds) || 0), 0);
-  const zipName = `${data.vendor}-${data.language}.zip`;
+  const folder = `${data.vendor}-${data.language}`;
+  const zipName = `${folder}.zip`;
+  const save = () => downloadZip(zipName, Object.fromEntries(
+    Object.entries({ ".env": data.env, ...data.folder }).map(([p, text]) => [`${folder}/${p}`, text])));
 
   /* ------------------------------------------------------- run record */
   const record = h("div", { class: "record" },
@@ -30,20 +36,11 @@ export function ScreenResult({ data, onRestart }) {
             ? (Number(s.seconds) < 1 ? "<1s" : `${Number(s.seconds).toFixed(1)}s`) : ""));
       if (!s.ok) row.dataset.skipped = "true";
       return row;
-    }),
-    when(!data.repairs, () => {
-      const row = h("div", { class: "row" },
-        h("span", { class: "mk" }, "—"),
-        h("span", { class: "what" }, "Escalate to a second model",
-          h("span", null, "Only runs when the repair loop stalls twice. It did not.")),
-        h("span", { class: "meta" }, "not needed"));
-      row.dataset.skipped = "true";
-      return row;
     }));
 
   const made = Section(
     { icon: ShieldIcon(), title: "How it was made",
-      lead: "Saved beside the code as run.json. This is what you show an engineer who asks where the code came from." },
+      lead: "This is what you show an engineer who asks where the code came from." },
     record,
     h("p", { class: "tablenote" },
       `The whole reference went in a single prompt (${data.usage.tokensIn.toLocaleString()} `
@@ -55,7 +52,7 @@ export function ScreenResult({ data, onRestart }) {
   /* ----------------------------------------------------------- checks */
   const sans = { fontFamily: "var(--sans)" };
   const checks = Section(
-    { icon: CheckIcon(), title: "Checks", lead: "All of these ran before this screen appeared." },
+    { icon: CheckIcon(), title: "Checks", lead: "All of these ran before this screen appeared. None of them ran the code: that is the first half of the steps below." },
     h("table", { class: "data" },
       h("tbody", null,
         h("tr", null, h("td", { style: sans }, "Static rules"),
@@ -107,87 +104,67 @@ export function ScreenResult({ data, onRestart }) {
     h("div", { class: "filebar" }, ...tabs),
     h("div", { class: "machine", style: { marginTop: "14px" } },
       h("div", { class: "bar" }, barName, envTag, h("span", { class: "sp" }), copyBtn,
-        h("button", { class: "btn bare tiny", onclick: () => downloadZip(zipName, files) },
-          "Download")),
+        h("button", { class: "btn bare tiny", onclick: save },
+          "Download all")),
       pre));
 
   envTag.hidden = active !== ".env";
 
   /* -------------------------------------------------------- the runbook */
-  const task = (n, title, body, cmd) =>
+  // Written by the server from the same source as START-HERE.md in the
+  // download, so the page and the folder cannot tell people different things.
+  let n = 0;
+  const task = (t) =>
     h("div", { class: "task" },
-      h("span", { class: "no" }, n),
-      h("div", null, h("h4", null, title), h("p", null, body),
-        when(cmd, () => h("pre", null, cmd))));
+      h("span", { class: "no" }, String(++n)),
+      h("div", null, h("h4", null, t.title), h("p", null, t.body),
+        when(t.cmd, () => h("pre", null, t.cmd))));
 
+  const practised = data.runbook.some((p) => p.id === "standin");
   const work = Section(
     { icon: RocketIcon(), title: "Putting it to work",
-      lead: "Two halves, and the order is the safeguard. Everything in the first half runs against a stand-in, so nothing you do there can reach your tenant." },
-
-    h("div", { class: "phase" },
-      h("h3", null, h("span", { class: "pw safe" }, ShieldIcon()), "First, prove it against a stand-in"),
-      h("p", null, "Nothing here can touch real data or real people."),
-      task("1", "Open the folder",
-        `${Object.keys(data.files).length + 1} files. You will only ever edit one of them.`,
-        `unzip ${zipName} && cd ${data.vendor}-${data.language}`),
-      task("2", "Put your token in the keys file",
-        "Open .env, fill in the credential line, save. Leave RUN_MODE on sandbox — the rest is already filled in from your answers."),
-      task("3", "Let it check itself",
-        "Reads the code for unsafe patterns, runs it against a stand-in vendor, runs the tests. It never touches your tenant. If this is not clean, stop here.",
-        "node verify.mjs"),
-      task("4", "Run it and read the result",
-        "You should see a list that looks like your company, and a line saying how it judged each person. If the names look wrong, that is a collection problem, not a code problem.",
-        "RUN_MODE=sandbox npm start"),
-      task("5", "If it looks wrong, go back a step",
-        "Change what you chose on the review screen and write it again. Do not hand-edit the code — the next run overwrites it, and the checks only cover code the builder wrote.")),
-
-    h("div", { class: "phase" },
-      h("h3", null, h("span", { class: "pw warn" }, RocketIcon()), "Then point it at your tenant"),
-      h("p", null, "One line changes. Nothing else does."),
-      task("6", "Change one line",
-        "Set RUN_MODE to production in .env. That is the only edit between the two environments.",
-        "RUN_MODE=production"),
-      task("7", "Run it by hand first and watch",
-        "Do not schedule it yet. Run it once while you are sitting there and compare the count against what you expect.",
-        "RUN_MODE=production npm start"),
-      task("8", "Move the token somewhere safe",
-        "Hand it to whoever looks after secrets and let them put it in your vault. Then delete it from the .env on your laptop."),
-      task("9", "Put it on a schedule",
-        "Once a few runs have been clean, let it refresh the licence picture on its own. It exits non-zero when a person needs to look, so your scheduler can depend on it.",
-        "0 2 * * *  npm start")),
-
+      lead: practised
+        ? "Two halves, and the order is the safeguard. Everything in the first half runs against a stand-in, so nothing you do there can reach your account. These steps are also in START-HERE.md in the download."
+        : "These steps are also in START-HERE.md in the download." },
+    ...data.runbook.map((p) => h("div", { class: "phase" },
+      h("h3", null, h("span", { class: `pw ${p.tone}` }, p.tone === "safe" ? ShieldIcon() : RocketIcon()), p.title),
+      h("p", null, p.lead), ...p.steps.map(task))),
     h("div", { style: { marginTop: "28px" } },
-      Notice({ kind: blocked ? "stop" : "plain",
-               title: blocked ? "This one is not ready for the first half yet"
-                              : "verify is a gate, not a suggestion" },
-        blocked
-          ? `${data.blocking} problem${data.blocking === 1 ? "" : "s"} survived repair, so do not `
-            + "run this against a real tenant at all. Fix the findings or write it again — the "
-            + "stand-in exists so that costs you nothing but time."
-          : "It exits non-zero when the connector is not fit for a real key, so a scheduler or "
-            + "CI can depend on it. Change what you collect later and it starts again from the "
-            + "beginning. A connector that has never been proven against a stand-in never gets a "
-            + "real key.")));
+      blocked
+        ? Notice({ kind: "stop", title: "Do not use this one" },
+            (data.blocking
+              ? `${data.blocking} problem${data.blocking === 1 ? "" : "s"} survived repair, so `
+              : "Part of it is missing, so ")
+            + "do not run this against a real account at all. Generate it again: that costs you nothing but time.")
+        : practised
+          ? Notice({ title: "The check is a gate, not a suggestion" },
+              "Until the check has passed, npm start refuses to contact your real account. Change one line of the code and it has to pass again.")
+          : Notice({ title: "This has not been run by anyone yet" },
+              `The code was scanned for unsafe patterns, but ${data.label} has no practice run here. Treat the first run as the test.`)));
 
   const actions = Actions({
-    back: onRestart, backLabel: "Build another",
-    state: [`${Object.keys(data.files).length} files, ready to run against a stand-in`,
-            "start with step 1 in the notes above"],
+    back: blocked ? onRetry : onRestart, backLabel: blocked ? "Go back and try again" : "Build another",
+    state: blocked ? ["Not fit to use", "your choices are kept"]
+      : [practised ? "Ready to run against a stand-in" : "Scanned, not yet run",
+         "start with step 1 in the notes above"],
   },
-    h("button", { class: "btn cta", onclick: () => downloadZip(zipName, files) },
-      DownloadIcon(), h("span", null, "Download the folder")));
+    h("button", { class: blocked ? "btn quiet" : "btn cta", onclick: save },
+      DownloadIcon(), h("span", null, blocked ? "Download it anyway" : "Download the folder")));
 
   const el = h("div", { class: "col" },
     Head({
       eyebrow: `Generated by ${data.model}`,
-      title: blocked ? `The ${label} integration did not pass its own checks`
+      title: incomplete && !data.blocking ? `The ${label} integration came back incomplete`
+           : blocked ? `The ${label} integration did not pass its own checks`
                      : `Your ${label} integration is ready`,
-      body: blocked
+      body: incomplete && !data.blocking
+        ? `The model left out ${data.missing.join(" and ")}, so this cannot run. Go back and generate it again.`
+        : blocked
         ? `${data.blocking} problem${data.blocking === 1 ? "" : "s"} survived the repair attempts. `
           + "The code is here so you can see what went wrong, but it is not fit to point at a "
           + "real tenant."
-        : `${Object.keys(data.files).length} files, nothing to install. Two of them matter: `
-          + "the keys file you fill in, and the connector that does the work.",
+        : "Nothing to install beyond " + (data.language === "node" ? "Node.js" : data.label)
+          + ". You will only ever edit one file: .env, where the key goes.",
     }),
     made, checks, fileSec, work, actions.el);
 

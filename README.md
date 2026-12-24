@@ -56,7 +56,8 @@ the same gates, but it is a *reference*, not the artefact of a live model call.
 | `node generated/calendly/run-sync.mjs --production` | Real tenant. Needs a token. |
 | `npm run doctor` | Check the build and every provider, and say what is wrong. |
 | `npm start` | Serve the web app and the API on :4000. |
-| `npm test` | 70 acceptance tests, no key or network needed. |
+| `npm test` | 96 acceptance tests, no key or network needed. |
+| `node test/browser/drive.mjs` | Drives every screen in a real browser. Needs Playwright. |
 
 `run-sync.mjs` exit codes are meant for a scheduler: `0` synced, `1` a human
 must fix something, `2` the vendor was unreachable — safe to retry.
@@ -73,6 +74,9 @@ special case.
 node generate.mjs --vendor stripe --url https://docs.stripe.com/api --lang node
 node verify.mjs
 ```
+
+An `llms.txt` is a table of contents, not documentation, so the pages it lists
+on limits, paging, sign-in, people and activity are fetched too, up to twelve.
 
 `--url` probes the well-known machine-readable paths first (`/openapi.json`,
 `/llms.txt`, `/.well-known/api-catalog`) and falls back to the page you gave
@@ -255,182 +259,6 @@ it.
 stub model and writes `shots/*.png` for every screen in both themes, which is
 how the build gets looked at rather than assumed.
 
-### When the model does not answer in the expected shape
-
-A real run failed with "the model returned nothing parseable". The model had
-written perfectly good code; it had simply labelled the files a way the parser
-did not recognise. The parser accepts several conventions now, but enumerating
-every shape a model might invent is a losing game.
-
-So when a codegen reply cannot be parsed, the pipeline sends the model its own
-reply back and asks it to re-emit exactly that code, labelled, changing
-nothing. One cheap call, and it costs nothing when the first reply was already
-fine. If the relabelled reply parses, the run continues; the run record shows
-`codegen_reformat` so the recovery is visible rather than silent.
-
-Two related cases are now told apart from "unparseable", because the fix for
-each is different: a reply **cut off** at the output cap, and a reasoning model
-that returned only `reasoning_content` and no answer.
-
-### Providers
-
-The chain is ordered by how much documentation each will take in **one**
-request, because that decides whether the whole reference survives the trip:
-
-| | free tier | context | one request | notes |
-|---|---|---|---|---|
-| Gemini | AI Studio | 1,048,576 | generous | the whole reference in one prompt |
-| NVIDIA | build.nvidia.com credits | ~131,072 | generous | Nemotron, OpenAI-compatible |
-| OpenRouter | `:free` model pool | ~131,072 | varies | |
-| Cerebras | free tier | ~131,072 | varies | |
-| Groq | free developer tier | 131,072 | **8,000** | large context, small per-request cap |
-
-Groq is last for that reason: its models hold 131k but its free tier refuses a
-32k request. NVIDIA is a good second key — Gemini's quota resets slowly, and a
-second large-context provider is what keeps the single-prompt design intact
-rather than falling back to a trimmed reading.
-
-Every provider here speaks the OpenAI API, so adding one is a row in
-`PROVIDERS` plus a key in `.env`. Model IDs are starting points: a retired name
-costs one round trip, because the client asks `/models` and substitutes.
-
-### A request limit is not a context window
-
-A free tier commonly serves a large-context model behind a small per-minute
-cap. Groq's serves 131,072-context models and refuses a 32,000-token request:
-
-```
-413 Request too large ... tokens per minute (TPM): Limit 8000, Requested 32175
-```
-
-The chain checked the model's context window, which said the prompt fitted,
-and spent the request anyway. Three things changed:
-
-- **The cap is checked before the request.** `<PROVIDER>_TPM` in `.env` sets
-  it; Groq's free-tier 8,000 is assumed as a default. A provider that cannot
-  take the payload is skipped rather than called.
-- **A refusal teaches the chain.** The provider names its limit in the error;
-  that number is remembered for the rest of the run.
-- **The documentation is trimmed to fit rather than the run dying.** Sending
-  the whole reference in one prompt is the preferred path, not a requirement:
-  an excerpt read by a model that will accept it beats no integration at all.
-  When this happens the UI says so plainly, because the reading is then
-  partial and the spec should be read with that in mind.
-
-### Surviving a free tier
-
-Two failures showed up in real runs, and neither was the user's fault:
-
-```
-gemini/gemini-3.8-flash: 503 "This model is currently experiencing high demand"
-groq/llama-3.3-70b-versatile: 404 "The model does not exist"
-```
-
-The first is transient and clears in seconds. The second is a model ID the
-vendor retired. The chain handled both the same way - give up and move on -
-so one busy minute at Google plus one stale constant ended a build that should
-have completed.
-
-Now:
-
-- **Transient statuses are retried on the same provider** (408, 409, 425, 429,
-  500, 502, 503, 504) with exponential backoff and jitter, honouring
-  `Retry-After` when the vendor sends it. `AI_MAX_ATTEMPTS` sets the budget,
-  default 3. Dropping to a weaker fallback because the preferred model was
-  briefly busy is a worse answer than waiting two seconds.
-- **A retired model ID is looked up, not guessed.** Every provider here speaks
-  the OpenAI API, so every one exposes `/models`. On a model-shaped 404 the
-  client asks what is actually served, picks the closest match by family
-  (skipping whisper, embedding and guard models, which answer but cannot
-  converse), and retries. A stale default now costs one round trip instead of
-  the run.
-
-**A substitution must be chat-capable.** An early version picked
-`canopylabs/orpheus-arabic-saudi` -- a text-to-speech model -- to write a
-connector, because the key in question served only guard, speech and whisper
-models and the chooser fell back to "the first usable id". A denylist alone
-cannot work here: it only excludes what someone thought of. A model now needs
-a positive signal of a conversational family, and short family names match on
-token boundaries (`holographic` contains `phi`). When nothing qualifies the
-run stops and says the key is scoped to the wrong product.
-
-**A spent quota is not a rate limit.** Both arrive as 429. Backing off and
-retrying a per-day quota burns the attempt budget and delays an answer the
-user has to act on, so they are told apart and reported separately.
-
-**Failures are explained, not dumped.** The aggregate error names every
-provider and status, which is right to keep and wrong to show someone who just
-wants their integration. The UI gets one sentence and one action - a spent
-quota, a busy model, a key that cannot chat, a retired model name, a refused
-key, a reply cut short, an unreachable provider - with the original error kept
-underneath as technical detail.
-
-The matcher is deliberately narrow: `404 organization not found` is not a
-model problem, and `503 the model is experiencing high demand` is transient,
-not missing. `test/resilience.test.mjs` pins all of it.
-
-### When a model name is retired
-
-Vendors retire model names on their own schedule. Google withdrew
-`gemini-2.5-pro` from new API keys and pointed new projects at
-`gemini-3.8-flash`, which is GA with the same 1,048,576-token window - so the
-single-prompt design is unaffected, but the default had to move.
-
-Two things make that survivable without a code change:
-
-- `<PROVIDER>_MODEL` in `.env` overrides the routed model for any provider
-  (`GEMINI_MODEL`, `GROQ_MODEL`, ...). Follow the vendor's rename there.
-- The chain now fails over on **any** provider error, not only rate limits and
-  5xx. The earlier version threw on anything else, reasoning a bad request
-  would fail the same way everywhere. That is wrong for the two most likely
-  failures: model names and API keys are both per-provider. A retired model on
-  Gemini now simply moves the call to Groq.
-
-When every provider is exhausted the error names the override that fixes it.
-`test/failover.test.mjs` pins all of this.
-
-## The web app
-
-### Visual system
-
-An earlier pass of this UI was built in the Tailwind/shadcn register, and that
-was the mistake: identical rounded cards, one radius on everything, an
-all-caps tracked label above every heading, meta strings joined with middle
-dots, monospace for every small label. Those are defaults, not decisions, and
-they appear whatever the product is.
-
-This version is built from what the product actually does. Its thesis is that
-a machine's reading of an API is **provisional** until a person commits to it,
-so the interface makes that distinction visible:
-
-- **Claims** the model made sit on paper behind a left rule, in lighter ink,
-  attributed to the documentation page they came from. They are quotations,
-  not facts.
-- **Decisions** the user makes are flush rows that go solid when chosen.
-- **Machine output** - code - is dark. It is a different material from the
-  page and is not styled to blend into it.
-
-Consequently surfaces do not share one radius or one shadow, there are no
-all-caps labels, and monospace appears only where the content really is a
-machine artifact: endpoints, paths, counts, code.
-
-The layout is a top bar, a progress rule and one working column, which is the
-shape the approved frames use. Progress is drawn as a single rule divided into
-four, filled as far as the build has got: the shape carries the information,
-so the steps need no numbered badges on top of it. What the build has
-established - the API, its endpoints, how it signs in, what you chose to
-collect - sits on one line beneath it, values carrying the weight and labels
-staying quiet. Body text stays inside a measure of under 70 characters.
-
-Type is IBM Plex Sans with Plex Mono, chosen because Plex was drawn for
-technical documentation, which is this product's input. The one bold moment is
-the understanding figure on the review screen, set at 72px as type rather than
-as a progress meter; everything around it stays quiet.
-
-`node app/test/shots.mjs` drives the whole wizard in headless Chrome against a
-stub model and writes `shots/*.png` for every screen in both themes, which is
-how the build gets looked at rather than assumed.
-
 ### Two worked examples
 
 `test/examples.test.mjs` runs Calendly and GitHub side by side, offline and
@@ -544,15 +372,25 @@ deployed.
 first and the function picks up everything else, so there is one request
 handler in both places and nothing can drift between them.
 
-**The limit worth knowing before you demo it.** A Vercel function is killed at
-`maxDuration`, set here to 60 seconds, which is the Hobby ceiling. Reading the
-documentation (step 1 to step 2) takes around 20 seconds and finishes
-comfortably. Writing the integration takes 40-60 seconds and can be cut off
-mid-stream. On Pro, raise it:
+**The time limit.** Vercel stops a function at `maxDuration`, set in
+`vercel.json` to 300 seconds, which is the most the free plan allows. (An
+earlier version set it to 60 and described that as the free plan's ceiling. It
+was not, and every live run died there.) `server.mjs` stops itself at 280
+seconds so there is time to tell the person what happened, and each model call
+has its own limit: 90 seconds to read, 200 to write, 120 to correct. A test
+holds the server's limit below the platform's.
 
-```json
-"functions": { "api/index.mjs": { "maxDuration": 300, "memory": 1024 } }
-```
+| Setting | Does |
+|---|---|
+| `RUN_BUDGET_MS` | how long one run may take before it stops itself |
+| `AI_TIMEOUT_MS` | how long to wait for any single model reply |
+| `GEMINI_REASONING_EFFORT` | `low` makes a thinking model answer faster, less carefully |
+
+Documentation over about 3.5 MB is refused at step 1: the browser sends the
+reviewed text back at step 3, and Vercel refuses request bodies over 4.5 MB.
+
+**The deployed site has no login and no per-visitor limit.** Anyone with the
+address can spend the model allowance behind it.
 
 Serverless is a poor shape for this workload in general: every request is a
 cold process, nothing is shared between them, and the wizard streams progress
@@ -564,8 +402,6 @@ written against the text you approved, never a fresh fetch of the vendor's
 site -- without depending on server memory. A direct API caller that sends a
 stale `sessionId` and no reviewed text is still refused.
 
-For a live demo in front of someone, run it locally with `npm start`; deploy
-for the link.
 
 ---
 
@@ -653,6 +489,13 @@ generated/calendly/     reference connector (see table above)
   errors.mjs            retryable vs configuration taxonomy
   run-sync.mjs          the entry point
 
+kit/                    what every download gets besides the generated code
+  start.mjs               launcher: sandbox or production, and the refusal
+  verify.mjs              the check
+  install.mjs             the stand-in, answering in place of the network
+  assemble.mjs            settings file, stand-in data, folder contents
+  runbook.mjs             the steps, for the last screen and START-HERE.md
+
 server.mjs              HTTP server: hosts the API and the UI; exports handler
 api/index.mjs           serverless entry point; mounts the same handler
 public/                 the UI, served as written -- no build step
@@ -674,11 +517,24 @@ test/                   acceptance tests the sandbox gate runs
   parseFiles.test.mjs    10  - the codegen reply parser, every shape models emit
   resilience.test.mjs    11  - retries, model discovery, quota, chat-capability
   failover.test.mjs       4  - provider failover
+  failures.test.mjs      26  - every way a run is known to go wrong, as the person sees it
+  browser/drive.mjs       the real page in a real browser; not part of npm test
 SAFEGUARDS.md           deliverable 2
 ```
 
 ## The one thing to know
 
-A connector cannot receive a production credential until `verify.mjs` passes.
-That is enforced in code — it exits non-zero — not recommended in a help
-article. See `SAFEGUARDS.md`.
+A Node.js connector cannot reach the real account until its check has passed.
+The download contains `verify.mjs` and a stand-in vendor built from the reviewed
+spec. `npm start` refuses production until `npm run verify` has passed on
+exactly the code in the folder, and refuses again if one line changes.
+
+What that does not cover:
+
+- Someone who runs `run-sync.mjs` directly goes around the launcher.
+- The stand-in is built from our reading of the documentation. If the reading is
+  wrong, the stand-in is wrong the same way. The first real run is the real test.
+- Python and Go get the safety rules and a compile check. There is no practice
+  run for them, and the screens say so.
+
+`kit/` holds all of this. See `SAFEGUARDS.md`.

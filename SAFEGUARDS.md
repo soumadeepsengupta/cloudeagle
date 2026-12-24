@@ -27,9 +27,10 @@ flowchart LR
     F -. blocking finding .-> E
 ```
 
-The repair loop is the only edge that goes backwards. Everything else is
-one-way, and `verify.mjs` exits non-zero at gates 1, 3 and 4 — so a scheduler or
-CI step can depend on it.
+The repair loop is the only edge that goes backwards. Gate 4 runs on the
+customer's machine: `verify.mjs` ships in every download and exits non-zero at
+gates 3 and 4, and `npm start` will not touch a real account until it has
+passed. That is Node.js only. Python and Go stop at gate 3 plus a compile check.
 
 ---
 
@@ -37,7 +38,7 @@ CI step can depend on it.
 
 | Gate | Type | Rejects | Why a model produces this |
 |---|---|---|---|
-| 1 | structural | Confidence < 0.70; cursor paging declared with no cursor path; zero user endpoints | Docs were ambiguous and the model filled the gap |
+| 1 | structural | Command line: confidence < 0.70, cursor paging with no cursor path, zero user endpoints. Web app: no endpoints at all stops; the others are shown as a warning the reviewer can continue past | Docs were ambiguous and the model filled the gap |
 | 2 | human | A guess presented as fact | 3 open questions are shown *as questions*, not resolved silently |
 | 3 | automatic | Off-allowlist host, credential in a log line, write verb in a read-only connector, missing timeout, no 429 handling, unbounded paging | All produce code that looks correct and passes a happy-path test |
 | 4 | behavioural | Backoff that doesn't wait, retry on a 401, cursor loop that never ends, 403 that kills the sync | Only observable by running it against adversarial conditions |
