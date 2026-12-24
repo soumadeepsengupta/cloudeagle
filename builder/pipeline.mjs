@@ -78,8 +78,60 @@ Rules:
    from in \`source\` as the doc path or heading - on each endpoint, on
    \`auth\` (and \`auth.rotation_source\` when tokens rotate), and on
    \`rate_limit\`. Omit \`source\` rather than inventing a path.
+9. Include only the GET endpoints needed to answer "who has an account, and do
+   they use it": the one that lists people, those that show activity, and any
+   that must be called first to find an identifier. Normally two to six. Sign-in
+   endpoints are not endpoints here; they belong in \`auth\`.
+10. When an administrator can create a token or key and paste it in, describe
+   that in \`auth\`, even if OAuth is offered as well. Use "oauth2" only when it
+   is the only way in.
 
-Return a single JSON object and nothing else.`;
+Return a single JSON object and nothing else, with EXACTLY these keys. This is
+not OpenAPI; do not use its layout or your own. Use null for what the
+documentation does not state.
+
+{
+  "vendor": "the product's name",
+  "base_url": "https://api.example.com/v1",
+  "doc_url": "https://...",
+  "auth": {
+    "kind": "bearer_token" | "api_key_header" | "basic" | "oauth2",
+    "header": "Authorization",
+    "scheme": "the word before the credential, such as Bearer, or an empty string",
+    "scopes": ["permissions these endpoints need"],
+    "token_url": null, "authorize_url": null,
+    "refresh_token_rotates": false,
+    "notes": "", "source": null, "rotation_source": null
+  },
+  "pagination": {
+    "kind": "cursor" | "page_number" | "offset_limit" | "link_header" | "none",
+    "items_path": "dotted path to the list of rows in a response, or an empty string when the response is itself a list",
+    "next_token_path": "dotted path to the next cursor, or null",
+    "next_url_path": "dotted path to the next page's address, or null",
+    "token_param": "query parameter that carries the cursor, page number or offset",
+    "size_param": "query parameter for the page size",
+    "default_size": 20, "max_size": 100
+  },
+  "rate_limit": {
+    "requests": 500, "window_seconds": 60, "scope": "user",
+    "limit_header": null, "remaining_header": null, "reset_header": null,
+    "retry_after_header": null, "retry_status": 429, "source": null
+  },
+  "endpoints": [{
+    "name": "short_snake_case_name",
+    "path": "/path/from/base_url/{with_placeholders}",
+    "method": "GET",
+    "purpose": "users" | "usage" | "metadata",
+    "description": "...", "summary": "...", "source": null,
+    "items_path": "as in pagination, or the path to the object when it returns one thing",
+    "required_params": { "name": "type" }, "optional_params": ["name"],
+    "scopes": [], "requires_plan": "plan name, or null",
+    "field_map": { "email": "dotted.path", "name": "dotted.path", "role": "dotted.path", "last_active_at": "dotted.path" }
+  }],
+  "conventions": ["..."],
+  "open_questions": ["..."],
+  "confidence": 0.0
+}`;
 
 export class BuildRun {
   constructor(vendor) { this.vendor = vendor; this.results = []; }

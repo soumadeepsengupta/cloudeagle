@@ -171,12 +171,13 @@ function looksLikeLogin(html, finalUrl) {
 const TOPICS = [
   [/rate.?limit|request.?limit|throttl/, 1],
   [/paginat|conventions/, 2],
+  [/current.user|who.?am.?i|get.self\b|token.info/, 1],
   [/personal.access.token|refresh.token|api.?keys?\b|authenticat|authoriz/, 3],
   [/\b(?:organi[sz]ation|workspace|team|account|group)?.?(?:users?|members?|memberships?|people|seats?)\b/, 3],
   [/activity|audit|usage|last.?(?:seen|active)|sign.?ins?|(?:scheduled|meeting)?.?events\b|sessions?\b/, 3],
 ];
 const IRRELEVANT =
-  /creat|delet|remov|updat|revok|invit|webhook|embed|\bmcp\b|changelog|release.notes|migrat|billing|\bsdk|\bssh|two.factor|2fa|sudo|signature|deploy.keys?|availab|holiday|busy|limits?.*meeting|meeting.limits|locations?\b|no.show|contact/;
+  /creat|delet|remov|updat|revok|invit|webhook|embed|\bmcp\b|changelog|release.notes|migrat|billing|\bsdk|\bssh|two.factor|2fa|sudo|signature|deploy.keys?|availab|holiday|busy|limits?.*meeting|meeting.limits|locations?\b|no.show|contact|introspect|authori[sz]e\b|authorization.code/;
 
 /** Which pages of an index matter for "who has a seat, and do they use it". */
 export function pickPages(index, entryUrl, limit = MAX_INDEX_PAGES) {

@@ -46,6 +46,23 @@ export function providerReport(preferred, docTokens) {
 }
 
 /**
+ * Valid JSON in a layout of the model's own is not a reading.
+ *
+ * makeSpec fills whatever is absent with defaults, so an OpenAPI-shaped answer
+ * came out as a complete-looking spec with vendor "unknown", no rate limit and
+ * nobody to report on. The first live run to finish did exactly that.
+ */
+function wrongShape(raw) {
+  const rows = Array.isArray(raw?.endpoints) ? raw.endpoints : null;
+  const missing = ["vendor", "base_url", "auth", "pagination", "rate_limit"].filter((k) => !(k in (raw ?? {})));
+  if (!rows) missing.push("endpoints");
+  else if (rows.length && !rows.some((e) => e?.purpose)) missing.push("endpoints[].purpose");
+  if (missing.length > 1 || missing.some((m) => m.startsWith("endpoints"))) {
+    throw new Error(`it is not in the required layout; missing ${missing.join(", ")}`);
+  }
+}
+
+/**
  * STAGE 1 — read the documentation, return a reviewable IntegrationSpec.
  *
  * Throws nothing on a bad model reply: a caller needs to show the raw text,
@@ -59,8 +76,12 @@ export async function extractSpec({ client, run, vendor, docs, onLog = () => {} 
 
   let spec = null, parseError = null;
   const read = () => {
-    try { spec = makeSpec(readJsonReply(res.text)); parseError = null; }
-    catch (e) { parseError = e.message; }
+    try {
+      const raw = readJsonReply(res.text);
+      wrongShape(raw);
+      spec = makeSpec(raw);
+      parseError = null;
+    } catch (e) { parseError = e.message; }
   };
   read();
   // One malformed reply is common and a second in a row is not. Asking again
@@ -69,8 +90,8 @@ export async function extractSpec({ client, run, vendor, docs, onLog = () => {} 
     onLog({ stage: "spec", event: "retry", message: parseError });
     try {
       res = await client.complete(Stage.SPEC_EXTRACT, SPEC_EXTRACT_SYSTEM,
-        `${ask}\n\nA previous reply could not be read as JSON (${parseError}). ` +
-        "Reply with one complete JSON object and nothing else.", docs);
+        `${ask}\n\nA previous reply could not be used (${parseError}). ` +
+        "Reply with one complete JSON object in exactly the layout you were given, and nothing else.", docs);
       read();
     } catch (e) { parseError = `${parseError}; asking again failed: ${e.message.split("\n")[0]}`; }
   }

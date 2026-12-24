@@ -241,6 +241,28 @@ test("8b · losing the model during a repair keeps the code and its faults", asy
   assert.ok(r.done.blocking >= 1, "and it is still blocked");
 });
 
+test("6c · the right facts in the wrong layout are not mistaken for a reading", async () => {
+  // The shape of the first live reply that finished: valid JSON, no use.
+  const theirs = { name: "Calendly", base_url: "https://api.calendly.com", authentication: { type: "bearer" },
+    endpoints: [{ path: "/organization_memberships", method: "GET", summary: "List Organization Memberships" }] };
+  const p = await provider((c) => JSON.stringify(c.n === 0 ? theirs : SPEC));
+  const r = await read(await app({ GEMINI_API_KEY: "aaaaaa", GEMINI_BASE_URL: p.url }));
+  assert.equal(r.done.spec.vendor, "AcmeDesk", "it was asked again");
+  assert.match(p.calls[1].prompt, /missing vendor, auth, pagination, rate_limit, endpoints\[\]\.purpose/);
+  // And the layout is actually in the instructions, with the keys the code reads.
+  for (const k of ["next_token_path", "items_path", "purpose", "requires_plan", "retry_status", "confidence", "refresh_token_rotates"]) {
+    assert.ok(p.calls[0].text.includes(k), k);
+  }
+});
+
+test("a fault inside the server ends the run with a message and a log line", async () => {
+  const p = await provider(() => JSON.stringify({ ...SPEC, endpoints: [{ ...SPEC.endpoints[0], description: null, name: 7 }] }));
+  const a = await app({ GEMINI_API_KEY: "aaaaaa", GEMINI_BASE_URL: p.url });
+  const r = await read(a);
+  says(r, /went wrong on our side/);
+  assert.match(a.err, /\[server\] read/);
+});
+
 /* -------------------------------------------------------------- input */
 
 async function site(routes) {

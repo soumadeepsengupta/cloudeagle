@@ -213,7 +213,8 @@ async function readJson(req, limit = 8 * 1024 * 1024) {
  * proxies from closing a quiet connection, and lets the browser tell "still
  * working" from "gone": without it, silence meant both.
  */
-function sse(res) {
+function sse(res, what) {
+  const began = Date.now();
   res.writeHead(200, {
     "Content-Type": "text/event-stream; charset=utf-8",
     "Cache-Control": "no-cache, no-transform",
@@ -223,12 +224,30 @@ function sse(res) {
   const gone = new AbortController();
   let over = false;
   const beat = setInterval(() => { if (!over) res.write(": working\n\n"); }, HEARTBEAT_MS);
-  const finish = () => { over = true; clearInterval(beat); };
+  // One line per run and how it ended. No address, name or content: enough to
+  // answer "did it finish, and if not, whose end was it" and nothing more.
+  const finish = (how) => {
+    over = true;
+    clearInterval(beat);
+    console.log(`[run] ${what} ${how} after ${((Date.now() - began) / 1000).toFixed(1)}s`);
+  };
   // Closed before we ended it: the tab was shut or the page reloaded. Stop
   // working, because nobody will see the answer and the quota is shared.
-  res.on("close", () => { if (!over) { finish(); gone.abort(); } });
+  res.on("close", () => { if (!over) { finish("abandoned: the browser went away"); gone.abort(); } });
   const send = (type, data) => { if (!over) res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`); };
-  const end = (type, data) => { if (over) return; send(type, data); finish(); res.end(); };
+  const end = (type, data) => {
+    if (over) return;
+    send(type, data);
+    finish(type === "done" ? "finished" : `failed: ${data.message}`);
+    res.end();
+  };
+  // For the handler's last-resort catch, which only has the response.
+  res.failRun = (e) => {
+    console.error(`[server] ${what}: ${e.stack ?? e}`);
+    end("error", { message: "Something went wrong on our side.",
+      detail: "Nothing you entered has been lost. Try again; if it happens twice, tell whoever runs this site.\n\n" +
+              `Technical detail: ${redact(e.message)}` });
+  };
   return {
     signal: gone.signal,
     log: (e) => send("log", e),
@@ -288,7 +307,7 @@ export const handler = async (req, res) => {
     if (pathname === "/api/extract" && req.method === "POST") {
       const body = await readJson(req);
       const vendor = (body.vendor || "vendor").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "") || "vendor";
-      const stream = sse(res);
+      const stream = sse(res, "read");
 
       if (!availableProviders().length) {
         return stream.fail("No AI provider key found.", HOSTED
@@ -373,7 +392,7 @@ export const handler = async (req, res) => {
     // ---- Screen 3 -> 4 : write the connector, gate it, repair it ----
     if (pathname === "/api/generate" && req.method === "POST") {
       const body = await readJson(req);
-      const stream = sse(res);
+      const stream = sse(res, "write");
       const target = TARGETS[body.lang];
       if (!target) return stream.fail(`Unknown language '${body.lang}'.`, `Use: ${Object.keys(TARGETS).join(", ")}`);
       if (!body.spec) return stream.fail("No spec supplied.", "Run the extraction step first.");
@@ -491,6 +510,9 @@ export const handler = async (req, res) => {
                          "Content-Length": data.length });
     return res.end(data);
   } catch (e) {
+    // Half way through a run this used to close the connection and say nothing,
+    // to the person or to the log.
+    if (res.failRun) return res.failRun(e);
     if (res.headersSent) return res.end();
     const status = e.status ?? (e instanceof SyntaxError ? 400 : 500);
     // The real error goes to the log; a stranger gets a sentence, not a stack.
