@@ -56,7 +56,7 @@ the same gates, but it is a *reference*, not the artefact of a live model call.
 | `node generated/calendly/run-sync.mjs --production` | Real tenant. Needs a token. |
 | `npm run doctor` | Check the build and every provider, and say what is wrong. |
 | `npm start` | Serve the web app and the API on :4000. |
-| `npm test` | 98 acceptance tests, no key or network needed. |
+| `npm test` | 100 acceptance tests, no key or network needed. |
 | `node test/browser/drive.mjs` | Drives every screen in a real browser. Needs Playwright. |
 
 `run-sync.mjs` exit codes are meant for a scheduler: `0` synced, `1` a human
@@ -169,9 +169,15 @@ Now:
 
 - **Transient statuses are retried on the same provider** (408, 409, 425, 429,
   500, 502, 503, 504) with exponential backoff and jitter, honouring
-  `Retry-After` when the vendor sends it. `AI_MAX_ATTEMPTS` sets the budget,
-  default 3. Dropping to a weaker fallback because the preferred model was
+  `Retry-After` when the vendor sends it: three times when another provider can
+  take over, seven (about a minute) when none can, unless `AI_MAX_ATTEMPTS`
+  says otherwise. Dropping to a weaker fallback because the preferred model was
   briefly busy is a worse answer than waiting two seconds.
+- **A dropped connection is rejoined, not restarted.** The page reconnects to the
+  run already in progress (`/api/resume`) and is sent only what it missed, so no
+  second request goes to the AI. This is held in the server's memory for 20
+  seconds; if the reconnect reaches a different server process, the page says the
+  connection was lost and the button works again.
 - **A retired model ID is looked up, not guessed.** Every provider here speaks
   the OpenAI API, so every one exposes `/models`. On a model-shaped 404 the
   client asks what is actually served, picks the closest match by family
@@ -517,7 +523,7 @@ test/                   acceptance tests the sandbox gate runs
   parseFiles.test.mjs    10  - the codegen reply parser, every shape models emit
   resilience.test.mjs    11  - retries, model discovery, quota, chat-capability
   failover.test.mjs       4  - provider failover
-  failures.test.mjs      28  - every way a run is known to go wrong, as the person sees it
+  failures.test.mjs      30  - every way a run is known to go wrong, as the person sees it
   browser/drive.mjs       the real page in a real browser; not part of npm test
 SAFEGUARDS.md           deliverable 2
 ```

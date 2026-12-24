@@ -47,8 +47,9 @@ for (let page = 0; page < MAX_PAGES; page++) {
 console.log(total + " people");`);
 
 /* A provider that waits when told to, so things can be done mid-run. */
-let delay = 300, badCode = false;
+let delay = 300, badCode = false, asked = 0;
 const stub = createServer((req, res) => {
+  asked++;
   let b = ""; req.on("data", (c) => { b += c; });
   req.on("end", () => setTimeout(() => {
     const spec = b.includes("convert SaaS API");
@@ -62,8 +63,9 @@ const appPort = 30000 + Math.floor(Math.random() * 9000);
 const app = spawn(process.execPath, ["server.mjs"], { cwd: ROOT, stdio: "ignore", env: { ...process.env, PORT: appPort, GEMINI_API_KEY: "stubstub", GROQ_API_KEY: "", GEMINI_BASE_URL: `http://127.0.0.1:${stub.address().port}/v1` } });
 
 /* A proxy in front, able to cut a stream the way the host does. */
-let cutNext = false, posts = 0;
+let cutNext = false, forgotten = false, posts = 0;
 const proxy = createServer((req, res) => {
+  if (forgotten && req.url === "/api/resume") { res.writeHead(410); return res.end("{}"); }
   const cut = cutNext && req.method === "POST"; if (cut) cutNext = false;
   if (req.method === "POST") posts++;
   const up = httpRequest({ port: appPort, host: "127.0.0.1", path: req.url, method: req.method, headers: req.headers }, (r) => {
@@ -131,12 +133,20 @@ for (const [theme, vp] of [["light"], ["dark"], ["light", { width: 390, height: 
   check(/working · 0:0\d/.test(await p.locator(".working").innerText()), "the wait shows elapsed time");
   await p.context().close();
 }
-{ // the stream is cut, as the host does it
-  const p = await open(); delay = 5000; cutNext = true;
+{ // the line drops, and the run is still there
+  const p = await open(); delay = 5000; cutNext = true; const before = asked;
+  await start(p);
+  await p.getByText("The connection dropped. Reconnecting").waitFor({ timeout: 8000 });
+  await p.waitForFunction(() => /What the model found/.test(document.querySelector("h1").textContent), null, { timeout: 15000 });
+  check(asked - before === 1, `dropped line: finishes by itself, with ${asked - before} request to the AI`);
+  await p.context().close();
+}
+{ // the line drops, and the server that had the run is gone too
+  const p = await open(); delay = 5000; cutNext = true; forgotten = true;
   await start(p);
   await p.getByText("The connection was lost before this finished").waitFor({ timeout: 8000 });
   check(await btn(p, "Read the documentation").isEnabled(), "cut stream: says so, and the button works again");
-  delay = 200; await btn(p, "Read the documentation").click();
+  forgotten = false; delay = 200; await btn(p, "Read the documentation").click();
   await p.waitForFunction(() => /What the model found/.test(document.querySelector("h1").textContent));
   check(true, "cut stream: pressing it again succeeds");
   await p.context().close();

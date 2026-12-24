@@ -26,9 +26,13 @@ const LEARNED_LIMITS = new Map();
  * be configured by anything that sets the variable afterwards, which makes it
  * both untestable and unsettable from a .env the server loads later.
  */
-const maxAttempts = () => {
-  const n = Number(process.env.AI_MAX_ATTEMPTS);
-  return Number.isFinite(n) && n >= 0 ? n : 3;
+const maxAttempts = (lastResort) => {
+  const set = process.env.AI_MAX_ATTEMPTS?.trim();
+  if (set && Number(set) >= 0) return Number(set);
+  // Three retries are over in seven seconds, which is right when another
+  // provider is waiting and hopeless when none is: a real overload lasts
+  // longer than that. With nobody to fail over to, wait about a minute.
+  return lastResort ? 7 : 3;
 };
 
 /** Less than this left on the clock and a model call cannot usefully finish. */
@@ -188,7 +192,8 @@ export class Client {
    * @param signal   aborts everything when the person has gone away, so an
    *                 abandoned tab does not keep spending the quota.
    */
-  constructor({ dryRun = false, preferred = null, deadline = null, signal = null } = {}) {
+  constructor({ dryRun = false, preferred = null, deadline = null, signal = null, onWait = null } = {}) {
+    this.onWait = onWait;                       // told whenever a call has to be made again
     this.preferred = preferred;
     this.deadline = deadline;
     this.signal = signal;
@@ -218,7 +223,7 @@ export class Client {
     const causes = [];
     let sizeRefusals = 0, attempted = 0;
 
-    for (const name of this.chain) {
+    for (const [at, name] of this.chain.entries()) {
       attempted++;
       this.#checkpoint(errors, causes);
       const choice = pick(stage, name);
@@ -265,7 +270,12 @@ export class Client {
         return true;
       };
 
-      const attempts = maxAttempts();
+      // Whoever is left has to be able to take this request to count as a spare.
+      const spare = this.chain.slice(at + 1).some((other) => {
+        const cap = LEARNED_LIMITS.get(other) ?? requestLimitFor(other);
+        return !(cap && promptTokens > cap) && !(choice.needsFullDocs && docContext && !fits(other, docTokens));
+      });
+      const attempts = maxAttempts(!spare);
       for (let attempt = 0; attempt <= attempts && !gaveUp; attempt++) {
         this.#checkpoint(errors, causes);
         const callMs = Math.min(choice.timeoutMs, this.left);
@@ -300,7 +310,8 @@ export class Client {
           // One more go if there is room for a full attempt. A second hang in a
           // row is the provider's state, not bad luck, so it is not repeated.
           if (dropped++ < 1 && this.left > (timedOut ? choice.timeoutMs : MIN_CALL_MS)) {
-            if (!timedOut) await sleep(500);
+            if (timedOut) this.onWait?.({ stage: "model", event: "slow", seconds: Math.round(callMs / 1000) });
+            else await sleep(500);
             continue;
           }
           break;
@@ -415,6 +426,7 @@ export class Client {
           console.warn(`[pipeline] ${choice.provider.name} returned ${res.status}; ` +
                        `retrying in ${Math.round(wait / 1000)}s ` +
                        `(attempt ${attempt + 1} of ${attempts})`);
+          this.onWait?.({ stage: "model", event: "busy", seconds: Math.round(wait / 1000) });
           await sleep(wait);
           continue;
         }

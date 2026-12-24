@@ -213,33 +213,82 @@ async function readJson(req, limit = 8 * 1024 * 1024) {
  * proxies from closing a quiet connection, and lets the browser tell "still
  * working" from "gone": without it, silence meant both.
  */
-function sse(res, what) {
+/**
+ * Runs in progress, by the id the browser gave them, so that a dropped
+ * connection can be picked up again instead of losing two minutes of work.
+ *
+ * In memory only, and only while it is useful. On a serverless host the
+ * reconnect usually lands on the same process but is not promised to; when it
+ * does not, the browser is told so and the person presses the button again.
+ */
+const RUNS = new Map();
+const GRACE_MS = 20_000;        // how long a run outlives a dropped connection
+const KEEP_MS = 120_000;        // how long a finished one can still be collected
+
+const SSE_HEAD = {
+  "Content-Type": "text/event-stream; charset=utf-8",
+  "Cache-Control": "no-cache, no-transform",
+  Connection: "keep-alive",
+  "X-Accel-Buffering": "no",
+};
+
+/** Pick a dropped run up where the browser lost it. */
+function resume(res, { runId, seen }) {
+  const run = RUNS.get(String(runId));
+  if (!run) return json(res, 410, { error: "That run is no longer here." });
+  res.writeHead(200, SSE_HEAD);
+  run.attach(res, Math.max(0, Number(seen) || 0));
+}
+
+function sse(res, what, runId) {
   const began = Date.now();
-  res.writeHead(200, {
-    "Content-Type": "text/event-stream; charset=utf-8",
-    "Cache-Control": "no-cache, no-transform",
-    Connection: "keep-alive",
-    "X-Accel-Buffering": "no",
-  });
+  const id = /^[\w-]{16,64}$/.test(runId ?? "") ? runId : null;
+  const frames = [];
+  let out = null, waiting = null;
+  res.writeHead(200, SSE_HEAD);
   const gone = new AbortController();
   let over = false;
-  const beat = setInterval(() => { if (!over) res.write(": working\n\n"); }, HEARTBEAT_MS);
+  const beat = setInterval(() => { if (!over) out?.write(": working\n\n"); }, HEARTBEAT_MS);
   // One line per run and how it ended. No address, name or content: enough to
   // answer "did it finish, and if not, whose end was it" and nothing more.
   const finish = (how) => {
     over = true;
     clearInterval(beat);
+    clearTimeout(waiting);
+    if (id) setTimeout(() => RUNS.delete(id), KEEP_MS).unref();
     console.log(`[run] ${what} ${how} after ${((Date.now() - began) / 1000).toFixed(1)}s`);
   };
   // Closed before we ended it: the tab was shut or the page reloaded. Stop
   // working, because nobody will see the answer and the quota is shared.
-  res.on("close", () => { if (!over) { finish("abandoned: the browser went away"); gone.abort(); } });
-  const send = (type, data) => { if (!over) res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`); };
+  // A closed tab and a dropped line look the same from here, so a run that can
+  // be rejoined is given a moment first.
+  const lost = () => { finish("abandoned: the browser went away"); gone.abort(); };
+  const attach = (to, seen = 0) => {
+    clearTimeout(waiting);
+    const before = out;
+    out = to;
+    if (before && !before.writableEnded) before.end();
+    for (const f of frames.slice(seen)) to.write(f);
+    if (over) return to.end();
+    to.on("close", () => {
+      if (over || out !== to) return;
+      out = null;
+      if (id) waiting = setTimeout(lost, GRACE_MS); else lost();
+    });
+  };
+  attach(res);
+  if (id) RUNS.set(id, { attach });
+  const send = (type, data) => {
+    if (over) return;
+    const frame = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+    frames.push(frame);
+    out?.write(frame);
+  };
   const end = (type, data) => {
     if (over) return;
     send(type, data);
     finish(type === "done" ? "finished" : `failed: ${data.message}`);
-    res.end();
+    out?.end();
   };
   // For the handler's last-resort catch, which only has the response.
   res.failRun = (e) => {
@@ -303,11 +352,13 @@ export const handler = async (req, res) => {
       });
     }
 
+    if (pathname === "/api/resume" && req.method === "POST") return resume(res, await readJson(req));
+
     // ---- Screen 1 -> 2 : read the docs, return a reviewable spec ----
     if (pathname === "/api/extract" && req.method === "POST") {
       const body = await readJson(req);
       const vendor = (body.vendor || "vendor").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "") || "vendor";
-      const stream = sse(res, "read");
+      const stream = sse(res, "read", body.runId);
 
       if (!availableProviders().length) {
         return stream.fail("No AI provider key found.", HOSTED
@@ -332,7 +383,7 @@ export const handler = async (req, res) => {
         return stream.failWith(explainDocs(e), e);
       }
 
-      const client = new Client({ preferred: body.provider, deadline, signal: stream.signal });
+      const client = new Client({ preferred: body.provider, deadline, signal: stream.signal, onWait: stream.log });
       const run = new BuildRun(vendor);
       let stage;
       try {
@@ -392,7 +443,7 @@ export const handler = async (req, res) => {
     // ---- Screen 3 -> 4 : write the connector, gate it, repair it ----
     if (pathname === "/api/generate" && req.method === "POST") {
       const body = await readJson(req);
-      const stream = sse(res, "write");
+      const stream = sse(res, "write", body.runId);
       const target = TARGETS[body.lang];
       if (!target) return stream.fail(`Unknown language '${body.lang}'.`, `Use: ${Object.keys(TARGETS).join(", ")}`);
       if (!body.spec) return stream.fail("No spec supplied.", "Run the extraction step first.");
@@ -431,7 +482,7 @@ export const handler = async (req, res) => {
       const outDir = join(WRITABLE, "out", `${vendor}-${body.lang}`);
       const answers = readAnswers(body.answers, spec);
 
-      const client = new Client({ preferred: body.provider, deadline, signal: stream.signal });
+      const client = new Client({ preferred: body.provider, deadline, signal: stream.signal, onWait: stream.log });
       const run = new BuildRun(vendor);
       let code;
       try {

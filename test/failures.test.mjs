@@ -70,18 +70,19 @@ const GOOD = ["src/errors.mjs", "src/auth.mjs", "src/client.mjs", "src/connector
     file("test/connector.test.mjs", 'import { test } from "node:test";\ntest("x", () => {});')).join("\n\n");
 
 /** A scripted provider. `script(call)` returns a string to answer, or {status, body}, or "hang". */
-async function provider(script) {
+async function provider(script, held) {
   const calls = [];
   const s = createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => { raw += c; });
-    req.on("end", () => {
+    req.on("end", async () => {
       const body = raw ? JSON.parse(raw) : {};
       const system = body.messages?.[0]?.content ?? "";
       const call = { n: calls.length, key: (req.headers.authorization ?? "").slice(7), path: req.url, model: body.model,
                      stage: system.includes("convert SaaS API") ? "spec" : /previous output failed/.test(body.messages?.at(-1)?.content ?? "") ? "repair" : "code",
                      prompt: body.messages?.at(-1)?.content ?? "", text: raw };
       calls.push(call);
+      await held;
       const out = script(call);
       if (out === "hang") return;
       if (typeof out === "string") {
@@ -261,6 +262,43 @@ test("a fault inside the server ends the run with a message and a log line", asy
   const r = await read(a);
   says(r, /went wrong on our side/);
   assert.match(a.err, /\[server\] read/);
+});
+
+test("4c · with nobody to fall back to, an overload is waited out and shown", async () => {
+  const p = await provider((c) => c.n < 4 ? { status: 503, body: "overloaded", headers: { "retry-after": "1" } } : JSON.stringify(SPEC));
+  const a = await app({ GEMINI_API_KEY: "aaaaaa", GEMINI_BASE_URL: p.url, AI_MAX_ATTEMPTS: "" });
+  const r = await read(a);
+  assert.equal(r.done?.spec.vendor, "AcmeDesk", "four refusals used to end the run");
+  assert.equal(r.logs.filter((l) => l.stage === "model" && l.event === "busy").length, 4);
+});
+
+test("16b · a dropped connection rejoins the same run, without asking the AI twice", async () => {
+  let release; const held = new Promise((r) => { release = r; });
+  const p = await provider(() => JSON.stringify(SPEC), held);
+  const a = await app({ GEMINI_API_KEY: "aaaaaa", GEMINI_BASE_URL: p.url });
+  const runId = "0123456789abcdef-test";
+  const rejoin = (id, seen) => post(a, "/api/resume", { runId: id, seen });
+
+  const line = new AbortController();
+  const first = await fetch(`${a.base}/api/extract`, { method: "POST", signal: line.signal,
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ vendor: "acmedesk", text: TEXT, runId }) });
+  await first.body.getReader().read();
+  while (!p.calls.length) await new Promise((r) => setTimeout(r, 20));
+  line.abort();
+  await new Promise((r) => setTimeout(r, 200));
+
+  const back = rejoin(runId, 1);
+  await new Promise((r) => setTimeout(r, 200));
+  release();
+  const r = await back;
+  assert.equal(r.done?.spec.vendor, "AcmeDesk");
+  assert.ok(!r.logs.some((l) => l.stage === "docs" && l.event === "start"), "what was already seen is not sent again");
+  assert.equal(p.calls.length, 1, "one request to the AI in all");
+
+  // Dropped on the very last message: still there to collect.
+  assert.ok((await rejoin(runId, 1)).done);
+  // Somebody else's guess gets nothing.
+  assert.equal((await rejoin("not-a-run-anyone-has", 0)).status, 410);
 });
 
 /* -------------------------------------------------------------- input */
