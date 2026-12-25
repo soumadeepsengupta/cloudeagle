@@ -1,0 +1,9 @@
+.env
+node_modules/
+out/
+tmp/
+*.log
+shots/
+.vercel/
+# public/ is the UI itself, not build output: it is committed and deployed as
+# written. There is nothing to build, so nothing here excludes it.

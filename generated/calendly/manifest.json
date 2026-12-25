@@ -1,0 +1,137 @@
+{
+  "vendor": "Calendly",
+  "base_url": "https://api.calendly.com",
+  "doc_url": "https://developer.calendly.com/api-docs/overview/api/reference",
+  "generated_at": "2026-12-17",
+  "source_trust": "openapi",
+  "generator": {
+    "spec_extract": "gemini-2.5-pro",
+    "codegen": "gemini-2.5-pro",
+    "review": "gemini-2.5-pro"
+  },
+  "auth": {
+    "kind": "bearer_token",
+    "header": "Authorization",
+    "scheme": "Bearer",
+    "alternate": "oauth2",
+    "token_url": "https://auth.calendly.com/oauth/token",
+    "refresh_token_rotates": true,
+    "scopes": [
+      "organizations:read",
+      "activity_log:read"
+    ],
+    "notes": "PAT for single-tenant; OAuth 2.1 for multi-tenant. Refresh tokens are single-use and rotate on every refresh. Only 8 token requests per user per minute."
+  },
+  "pagination": {
+    "kind": "cursor",
+    "next_token_path": "pagination.next_page_token",
+    "next_url_path": "pagination.next_page",
+    "token_param": "page_token",
+    "size_param": "count",
+    "default_size": 20,
+    "max_size": 100,
+    "items_path": "collection"
+  },
+  "rate_limit": {
+    "requests": 500,
+    "window_seconds": 60,
+    "scope": "user",
+    "free_tier_requests": 50,
+    "limit_header": "X-RateLimit-Limit",
+    "remaining_header": "X-RateLimit-Remaining",
+    "reset_header": "X-RateLimit-Reset",
+    "retry_after_header": "Retry-After",
+    "retry_status": 429
+  },
+  "endpoints": [
+    {
+      "name": "current_user",
+      "path": "/users/me",
+      "method": "GET",
+      "purpose": "metadata",
+      "items_path": "resource",
+      "scopes": []
+    },
+    {
+      "name": "organization_memberships",
+      "path": "/organization_memberships",
+      "method": "GET",
+      "purpose": "users",
+      "items_path": "collection",
+      "required_params": {
+        "organization": "uri"
+      },
+      "optional_params": [
+        "user",
+        "email",
+        "role",
+        "count",
+        "page_token"
+      ],
+      "scopes": [
+        "organizations:read"
+      ]
+    },
+    {
+      "name": "scheduled_events",
+      "path": "/scheduled_events",
+      "method": "GET",
+      "purpose": "usage",
+      "items_path": "collection",
+      "required_params": {},
+      "optional_params": [
+        "organization",
+        "user",
+        "status",
+        "min_start_time",
+        "max_start_time",
+        "sort",
+        "count",
+        "page_token"
+      ],
+      "scopes": []
+    },
+    {
+      "name": "activity_log_entries",
+      "path": "/activity_log_entries",
+      "method": "GET",
+      "purpose": "usage",
+      "items_path": "collection",
+      "required_params": {
+        "organization": "uri"
+      },
+      "optional_params": [
+        "actor",
+        "min_occurred_at",
+        "max_occurred_at",
+        "sort",
+        "namespace",
+        "action",
+        "count",
+        "page_token"
+      ],
+      "scopes": [
+        "activity_log:read"
+      ],
+      "requires_plan": "Enterprise"
+    }
+  ],
+  "conventions": [
+    "Resources are referenced by URI, not by bare ID. Filters take the full https://api.calendly.com/users/XXXX string as the query value; a bare UUID returns 400.",
+    "Responses are deterministic irrespective of requester role, so the caller must be explicit about every filter. An admin token does not widen an unfiltered query.",
+    "Collections wrap rows in `collection`; single resources wrap in `resource`.",
+    "Activity Log is Enterprise-only and returns 403 with an upgrade message on lower tiers.",
+    "403 has three distinct documented shapes: insufficient scope, not-in-organization, and plan-required. They need different remediation and must not be collapsed."
+  ],
+  "open_questions": [
+    "The OAuth token endpoint host should be confirmed against https://calendly.com/.well-known/oauth-authorization-server at connection time rather than hard-coded.",
+    "Maximum `count` is documented as default 20; 100 is used as the ceiling based on the pagination examples. Confirm against a live tenant before relying on it.",
+    "Activity Log `details` is an untyped object in the schema, so no field-level mapping is attempted."
+  ],
+  "write_exempt_files": {
+    "auth.mjs": "OAuth token refresh is itself a POST to the token endpoint.",
+    "client.mjs": "Hosts the transport's postForm, used only by auth.mjs."
+  },
+  "confidence": 0.93,
+  "language": "node"
+}

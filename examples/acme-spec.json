@@ -1,0 +1,44 @@
+{
+  "vendor": "AcmeDesk",
+  "base_url": "https://api.acmedesk.io",
+  "doc_url": "https://developers.acmedesk.io/reference",
+  "auth": {
+    "kind": "api_key_header",
+    "header": "X-Api-Key",
+    "scheme": "",
+    "scopes": ["directory.read", "audit.read"],
+    "refresh_token_rotates": false
+  },
+  "pagination": {
+    "kind": "cursor",
+    "next_token_path": "next_cursor",
+    "token_param": "cursor",
+    "size_param": "limit",
+    "default_size": 25,
+    "max_size": 200,
+    "items_path": "results"
+  },
+  "rate_limit": {
+    "requests": 120,
+    "window_seconds": 60,
+    "scope": "org",
+    "limit_header": "RateLimit-Limit",
+    "remaining_header": "RateLimit-Remaining",
+    "reset_header": "RateLimit-Reset",
+    "retry_status": 429
+  },
+  "endpoints": [
+    { "name": "whoami", "path": "/v1/me", "method": "GET", "purpose": "metadata", "items_path": "account" },
+    { "name": "members", "path": "/v1/members", "method": "GET", "purpose": "users",
+      "items_path": "results", "required_params": { "workspace": "id" }, "scopes": ["directory.read"] },
+    { "name": "sessions", "path": "/v1/sessions", "method": "GET", "purpose": "usage",
+      "items_path": "results", "scopes": ["audit.read"], "requires_plan": "Business" }
+  ],
+  "conventions": [
+    "Identifiers are opaque strings, not URIs. Unlike Calendly, filters take the bare id.",
+    "The envelope is flat: rows under `results`, cursor under a top-level `next_cursor`.",
+    "Auth is a raw X-Api-Key header with no Bearer scheme."
+  ],
+  "open_questions": ["Maximum `limit` is documented as 200 but not enforced consistently."],
+  "confidence": 0.88
+}
