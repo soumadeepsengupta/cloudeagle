@@ -256,6 +256,20 @@ test("6c · the right facts in the wrong layout are not mistaken for a reading",
   }
 });
 
+test("6d · the instructions reach a provider that keeps only the last system message", async () => {
+  // Gemini does. Two were sent, so what it kept was the documentation.
+  const p = await provider((c) => c.stage === "spec" ? JSON.stringify(SPEC) : GOOD);
+  const a = await app({ GEMINI_API_KEY: "aaaaaa", GEMINI_BASE_URL: p.url });
+  await read(a); await write(a);
+  for (const c of p.calls) {
+    const sent = JSON.parse(c.text).messages, system = sent.filter((m) => m.role === "system");
+    assert.equal(system.length, 1);
+    assert.ok(!system[0].content.includes("lists people"), "and it is ours, not the vendor's page");
+    assert.ok(sent.some((m) => m.role === "user" && m.content.includes("lists people")), "the page is still sent");
+  }
+  assert.equal(p.calls.length, 2);
+});
+
 test("a fault inside the server ends the run with a message and a log line", async () => {
   const p = await provider(() => JSON.stringify({ ...SPEC, endpoints: [{ ...SPEC.endpoints[0], description: null, name: 7 }] }));
   const a = await app({ GEMINI_API_KEY: "aaaaaa", GEMINI_BASE_URL: p.url });

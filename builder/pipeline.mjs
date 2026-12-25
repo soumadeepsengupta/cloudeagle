@@ -248,8 +248,14 @@ export class Client {
         blame("too_large");
         continue;
       }
+      // One system message, never two. Gemini's OpenAI-compatible endpoint keeps
+      // only the last, so with the documentation sent as a second one the
+      // instructions were dropped without a word: the model was handed the
+      // reference and asked for "the IntegrationSpec" with no idea what that is.
+      // It is also where documentation belongs. A page off the internet is
+      // material to read, and should not speak with the authority of a rule.
       const messages = [{ role: "system", content: system }];
-      if (docContext) messages.push({ role: "system", content: docContext });
+      if (docContext) messages.push({ role: "user", content: docContext });
       messages.push({ role: "user", content: user });
 
       // Per provider: retry what is transient, re-point what is merely renamed,

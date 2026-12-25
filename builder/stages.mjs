@@ -56,7 +56,7 @@ function wrongShape(raw) {
   const rows = Array.isArray(raw?.endpoints) ? raw.endpoints : null;
   const missing = ["vendor", "base_url", "auth", "pagination", "rate_limit"].filter((k) => !(k in (raw ?? {})));
   if (!rows) missing.push("endpoints");
-  else if (rows.length && !rows.some((e) => e?.purpose)) missing.push("endpoints[].purpose");
+  else if (rows.length && !rows.some((e) => /^(users|usage|metadata)$/i.test(e?.purpose ?? ""))) missing.push("endpoints[].purpose");
   if (missing.length > 1 || missing.some((m) => m.startsWith("endpoints"))) {
     throw new Error(`it is not in the required layout; missing ${missing.join(", ")}`);
   }
