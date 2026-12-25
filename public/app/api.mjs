@@ -145,6 +145,7 @@ export function describe(e) {
     case "model:busy":   return { text:
       `The AI model is busy, so it is being asked again in ${e.seconds} second${e.seconds === 1 ? "" : "s"}…` };
     case "model:slow":   return { text: `No answer from the AI model after ${e.seconds} seconds, so it is being asked again…` };
+    case "model:writing": return { text: `${e.file ? `Writing ${e.file.split("/").pop()}, ` : ""}${e.chars.toLocaleString()} characters so far` };
     case "spec:start":   return { text: "Asking the model to map the API…" };
     case "spec:done":    return { tone: "hi", text:
       `Mapped ${e.endpoints} endpoint(s) from the documentation (${e.model}).` };

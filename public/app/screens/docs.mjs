@@ -126,6 +126,7 @@ export function ScreenDocs({ state, onSubmit }) {
       doing("Asking the model to map the API", "Looking for endpoints, sign-in, paging and rate limits");
       status.set("Asking the model to map the API", `${read}, sent in one prompt`);
     } else if (k === "spec:done") line({ title: "Mapped the API", detail: `${count(e.endpoints, "endpoint")}, ${e.model}` });
+    else if (k === "model:writing") status.set("The model is answering", describe(e).text);
     else {
       const said = describe(e).text;
       const was = running && [running.querySelector("h4").textContent, running.querySelector("p")?.textContent];

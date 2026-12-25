@@ -112,6 +112,8 @@ export function ScreenWriting({ state, onGenerate }) {
         finish({ title: "Checked its own work and corrected it", detail: `${nature(findings)}, sent back`,
                  model: e.model?.split("/").pop(), time: took() });
         return status.set("Checking it again", "Eight safety checks");
+      case "model:writing":
+        return status.set(sentBack ? "Rewriting the connector" : "Writing the connector", describe(e).text);
       default: return status.set(describe(e).text, "");
     }
   }

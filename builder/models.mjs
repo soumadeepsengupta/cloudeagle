@@ -177,7 +177,24 @@ function modelOverride(name) {
 }
 
 /**
- * How long one model call may take before it is treated as hung.
+ * How hard a thinking model should think, or null for its own default.
+ *
+ * Nothing is sent while it thinks, and on its default setting Gemini could
+ * spend minutes on that before the first line of nine files. The rules it has
+ * to follow are spelled out in the prompt and checked afterwards, so writing
+ * asks for less. Reading keeps the default: a misread page is not caught later.
+ */
+export function effortFor(stage, name) {
+  const set = process.env[`${name.toUpperCase()}_REASONING_EFFORT`]?.trim();
+  if (set) return set;
+  return name === "gemini" && (stage === Stage.CODEGEN || stage === Stage.REPAIR) ? "low" : null;
+}
+
+/**
+ * How long a model may stay silent before it is treated as hung.
+ *
+ * This is the wait for the first word, not for the whole reply. Replies are
+ * streamed, so one that is still arriving is never cut off for being long.
  *
  * This was a flat 300 seconds, longer than the whole request is allowed to
  * live once deployed -- so a stalled call was never given up on, the chain
@@ -186,8 +203,8 @@ function modelOverride(name) {
  */
 const STAGE_TIMEOUT_MS = {
   [Stage.SPEC_EXTRACT]: 90_000,
-  [Stage.CODEGEN]: 200_000,
-  [Stage.REPAIR]: 120_000,
+  [Stage.CODEGEN]: 120_000,
+  [Stage.REPAIR]: 100_000,
   [Stage.REVIEW]: 60_000,
 };
 function timeoutFor(stage) {

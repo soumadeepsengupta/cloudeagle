@@ -7,7 +7,7 @@
  * sellable to a security team: a customer approves a *spec* (readable) and a
  * *sandbox result* (evidence), never raw generated code they will not read.
  */
-import { PROVIDERS, Stage, chain, fits, keysFor, pick, availableProviders, requestLimitFor } from "./models.mjs";
+import { PROVIDERS, Stage, chain, fits, keysFor, effortFor, pick, availableProviders, requestLimitFor } from "./models.mjs";
 import { RETRYABLE, backoffMs, chooseModel, isBadKey, isModelMissing, isQuotaExhausted, isTooLarge, listModels, parseTokenLimit, perMinuteWaitMs, sleep, tokenAllowance } from "./resilience.mjs";
 
 /**
@@ -34,6 +34,45 @@ const maxAttempts = (lastResort) => {
   // longer than that. With nobody to fail over to, wait about a minute.
   return lastResort ? 7 : 3;
 };
+
+/** Once a reply has started, this much silence means it has died. */
+const STALL_MS = 45_000;
+
+/**
+ * Read a streamed reply into the shape an unstreamed one has.
+ *
+ * Asking for the reply in one piece meant hearing nothing until the last of
+ * nine files was finished, and "still writing" looked exactly like "hung": the
+ * first live runs were cut off at 200 seconds, twice each, for no better reason.
+ */
+async function readStream(res, { alive, onText }) {
+  let text = "", reasoning = "", finish = null, usage = null, ended = false, buffer = "";
+  const decoder = new TextDecoder();
+  const line = (l) => {
+    if (!l.startsWith("data:")) return;
+    const payload = l.slice(5).trim();
+    if (payload === "[DONE]") { ended = true; return; }
+    let d;
+    try { d = JSON.parse(payload); } catch { return; }
+    if (d.error) throw new Error(`stopped part way: ${String(d.error.message ?? "provider error").slice(0, 200)}`);
+    if (d.usage) usage = d.usage;
+    const c = d.choices?.[0];
+    if (!c) return;
+    if (c.finish_reason) finish = c.finish_reason;
+    reasoning += c.delta?.reasoning_content ?? c.delta?.reasoning ?? "";
+    if (c.delta?.content) { text += c.delta.content; onText(text); }
+  };
+  for await (const chunk of res.body) {
+    alive();
+    buffer += decoder.decode(chunk, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop();
+    lines.forEach(line);
+  }
+  line(buffer);
+  if (!ended && !finish) throw new Error("the reply stopped part way");
+  return { choices: [{ message: { content: text, reasoning_content: reasoning }, finish_reason: finish }], usage };
+}
 
 /** Less than this left on the clock and a model call cannot usefully finish. */
 const MIN_CALL_MS = 8_000;
@@ -261,7 +300,7 @@ export class Client {
       // Per provider: retry what is transient, re-point what is merely renamed,
       // and only then give up on this provider and try the next.
       let res = null, raw = "", model = choice.model, gaveUp = false, kind = "http";
-      let dropped = 0, waitedForMinute = false;
+      let dropped = 0, waitedForMinute = false, plain = false;
 
       // Several keys for one provider are tried before the chain drops to the
       // next provider: a second key of the same model is a far better answer
@@ -284,10 +323,19 @@ export class Client {
       const attempts = maxAttempts(!spare);
       for (let attempt = 0; attempt <= attempts && !gaveUp; attempt++) {
         this.#checkpoint(errors, causes);
-        const callMs = Math.min(choice.timeoutMs, this.left);
-        const signals = [AbortSignal.timeout(callMs)];
+        let callMs = Math.min(choice.timeoutMs, this.left);
+        const quiet = new AbortController();
+        const began = Date.now();
+        let firstAt = 0, shown = 0;
+        let timer = setTimeout(() => quiet.abort(), callMs);
+        const alive = () => {
+          clearTimeout(timer);
+          callMs = Math.max(1, Math.min(choice.timeoutMs, STALL_MS, this.left));
+          timer = setTimeout(() => quiet.abort(), callMs);
+        };
+        const signals = [quiet.signal];
         if (this.signal) signals.push(this.signal);
-        const effort = process.env[`${name.toUpperCase()}_REASONING_EFFORT`]?.trim();
+        const effort = plain ? null : effortFor(stage, name);
         try {
           res = await fetch(`${choice.provider.baseUrl}/chat/completions`, {
             method: "POST",
@@ -298,18 +346,29 @@ export class Client {
             body: JSON.stringify({
               model, max_tokens: choice.maxTokens,
               temperature: choice.temperature, messages,
+              ...(plain ? {} : { stream: true, stream_options: { include_usage: true } }),
               ...(effort ? { reasoning_effort: effort } : {}),
             }),
             signal: AbortSignal.any(signals),
           });
           // Read the body inside the same try: a connection that drops half way
           // through the reply is the same failure as one that never opened.
-          raw = await res.text();
+          if (res.ok && /event-stream/.test(res.headers.get("content-type") ?? "")) {
+            raw = JSON.stringify(await readStream(res, { alive, onText: (text) => {
+              firstAt ||= Date.now();
+              if (Date.now() - shown < 1000) return;
+              shown = Date.now();
+              this.onWait?.({ stage: "model", event: "writing", chars: text.length,
+                file: [...text.matchAll(/^### FILE: *(\S+)/gm)].at(-1)?.[1] ?? null });
+            } }));
+            console.log(`[pipeline] ${name} ${stage}: first words after ${((firstAt - began) / 1000).toFixed(1)}s, ` +
+                        `finished in ${((Date.now() - began) / 1000).toFixed(1)}s`);
+          } else raw = await res.text();
         } catch (e) {
           res = null;
           this.#checkpoint(errors, causes);          // cancelled, or out of time
           const timedOut = e.name === "TimeoutError" || e.name === "AbortError";
-          kind = timedOut ? "timeout" : "network";
+          kind = timedOut ? "timeout" : /part way/.test(e.message) ? "busy" : "network";
           errors.push(`${choice.provider.name}/${model}: ` + (timedOut
             ? `no answer after ${Math.round(callMs / 1000)}s` : e.message));
           console.warn(`[pipeline] ${name}: ${timedOut ? `no answer after ${Math.round(callMs / 1000)}s` : "connection failed"}`);
@@ -321,11 +380,19 @@ export class Client {
             continue;
           }
           break;
-        }
+        } finally { clearTimeout(timer); }
 
         if (res.ok) break;
 
         const body = raw.slice(0, 300);
+
+        // Not every provider or model takes the optional settings. The reply is
+        // worth more than they are, so ask again without them.
+        if (res.status === 400 && !plain && /reasoning|thinking|stream/i.test(body)) {
+          plain = true;
+          attempt--;
+          continue;
+        }
 
         // A renamed or retired model. Ask the provider what it serves now
         // rather than making the user edit a config to follow a vendor.

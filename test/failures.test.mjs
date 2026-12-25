@@ -85,6 +85,16 @@ async function provider(script, held) {
       await held;
       const out = script(call);
       if (out === "hang") return;
+      if (out.stream) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        for (const piece of out.stream) {
+          res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: piece } }] })}\n\n`);
+          await new Promise((r) => setTimeout(r, out.gap ?? 0));
+        }
+        if (out.stall) return;
+        if (!out.cut) res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 777, completion_tokens: 9 } })}\n\ndata: [DONE]\n\n`);
+        return res.end();
+      }
       if (typeof out === "string") {
         res.writeHead(200, { "Content-Type": "application/json" });
         return res.end(JSON.stringify({ choices: [{ message: { content: out }, finish_reason: "stop" }], usage: {} }));
@@ -284,6 +294,40 @@ test("4c · with nobody to fall back to, an overload is waited out and shown", a
   const r = await read(a);
   assert.equal(r.done?.spec.vendor, "AcmeDesk", "four refusals used to end the run");
   assert.equal(r.logs.filter((l) => l.stage === "model" && l.event === "busy").length, 4);
+});
+
+const pieces = (t, n) => t.match(new RegExp(`[\\s\\S]{1,${Math.ceil(t.length / n)}}`, "g"));
+
+test("4d · a long reply that is still arriving is not cut off, and its progress is shown", async () => {
+  // Three times longer than the silence allowed, but never silent that long.
+  const p = await provider(() => ({ stream: pieces(GOOD, 12), gap: 250 }));
+  const a = await app({ GEMINI_API_KEY: "aaaaaa", GEMINI_BASE_URL: p.url, AI_TIMEOUT_MS: "1000" });
+  const r = await write(a);
+  assert.ok(r.done?.files["run-sync.mjs"], "every file arrived");
+  assert.equal(p.calls.length, 1);
+  assert.ok(r.ms > 2500);
+  assert.ok(r.logs.some((l) => l.event === "writing" && l.chars > 0));
+  const sent = JSON.parse(p.calls[0].text);
+  assert.equal(sent.stream, true);
+  assert.equal(sent.reasoning_effort, "low");
+});
+
+test("4e · a reply that stalls or is cut short is asked for again, never used", async () => {
+  for (const how of ["stall", "cut"]) {
+    const half = pieces(GOOD, 4).slice(0, 2);
+    const p = await provider((c) => c.n === 0 ? { stream: half, [how]: true } : { stream: pieces(GOOD, 3) });
+    const a = await app({ GEMINI_API_KEY: "aaaaaa", GEMINI_BASE_URL: p.url, AI_TIMEOUT_MS: "700" });
+    const r = await write(a);
+    assert.equal(p.calls.length, 2, how);
+    assert.equal(r.done?.missing.length, 0, how);
+  }
+});
+
+test("4f · a provider that refuses the optional settings is asked without them", async () => {
+  const p = await provider((c) => c.n === 0 ? { status: 400, body: "Unknown field: reasoning_effort" } : GOOD);
+  assert.ok((await write(await app({ GEMINI_API_KEY: "aaaaaa", GEMINI_BASE_URL: p.url }))).done);
+  const again = JSON.parse(p.calls[1].text);
+  assert.ok(!("stream" in again) && !("reasoning_effort" in again));
 });
 
 test("16b · a dropped connection rejoins the same run, without asking the AI twice", async () => {

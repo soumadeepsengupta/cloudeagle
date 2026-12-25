@@ -56,7 +56,7 @@ the same gates, but it is a *reference*, not the artefact of a live model call.
 | `node generated/calendly/run-sync.mjs --production` | Real tenant. Needs a token. |
 | `npm run doctor` | Check the build and every provider, and say what is wrong. |
 | `npm start` | Serve the web app and the API on :4000. |
-| `npm test` | 101 acceptance tests, no key or network needed. |
+| `npm test` | 104 acceptance tests, no key or network needed. |
 | `node test/browser/drive.mjs` | Drives every screen in a real browser. Needs Playwright. |
 
 `run-sync.mjs` exit codes are meant for a scheduler: `0` synced, `1` a human
@@ -376,8 +376,8 @@ holds the server's limit below the platform's.
 | Setting | Does |
 |---|---|
 | `RUN_BUDGET_MS` | how long one run may take before it stops itself |
-| `AI_TIMEOUT_MS` | how long to wait for any single model reply |
-| `GEMINI_REASONING_EFFORT` | `low` makes a thinking model answer faster, less carefully |
+| `AI_TIMEOUT_MS` | how long a model may stay silent before it is given up on |
+| `GEMINI_REASONING_EFFORT` | `low`, `medium` or `high`. Left empty, writing code uses `low` and reading uses the model's own default |
 
 Documentation over about 3.5 MB is refused at step 1: the browser sends the
 reviewed text back at step 3, and Vercel refuses request bodies over 4.5 MB.
@@ -513,7 +513,7 @@ test/                   acceptance tests the sandbox gate runs
   parseFiles.test.mjs    10  - the codegen reply parser, every shape models emit
   resilience.test.mjs    11  - retries, model discovery, quota, chat-capability
   failover.test.mjs       4  - provider failover
-  failures.test.mjs      31  - every way a run is known to go wrong, as the person sees it
+  failures.test.mjs      34  - every way a run is known to go wrong, as the person sees it
   browser/drive.mjs       the real page in a real browser; not part of npm test
 SAFEGUARDS.md           deliverable 2
 ```
