@@ -264,8 +264,8 @@ test("6d · the instructions reach a provider that keeps only the last system me
   for (const c of p.calls) {
     const sent = JSON.parse(c.text).messages, system = sent.filter((m) => m.role === "system");
     assert.equal(system.length, 1);
-    assert.ok(!system[0].content.includes("lists people"), "and it is ours, not the vendor's page");
-    assert.ok(sent.some((m) => m.role === "user" && m.content.includes("lists people")), "the page is still sent");
+    assert.ok(!system[0].content.includes("AcmeDesk API reference"), "and it is ours, not the vendor's page");
+    assert.ok(sent.some((m) => m.role === "user" && m.content.includes("AcmeDesk API reference")), "the page is still sent");
   }
   assert.equal(p.calls.length, 2);
 });
