@@ -233,37 +233,24 @@ When every provider is exhausted the error names the override that fixes it.
 
 ### Visual system
 
-Built to the CloudEagle.ai design system, not to a generic UI kit: Plus Jakarta
-Sans, cobalt `#0B5CFF` on crisp light surfaces with slate ink, a two-blue
-ambient glow (`#DCE7FF` deep, `#EEF3FF` soft) behind the head of each page,
-drifting on a 44-second eased loop, module
-cards at 16px over a 1px `#E2E8F0` border with `0 4px 20px -2px rgba(15,23,42,.04)`,
-pills at 9999, controls at 10, and the hero readout at 20px with the floating
-elevation the system reserves for hero widgets. Semantic colour is the
-system's: `#EF4444` risk, `#F59E0B` warning, `#10B981` secure. Every metric
-carries `tabular-nums`.
+Built to the "v4 · Redesign" page of the Figma file: white and true black, one
+blue, hairline rings instead of heavy shadows, Geist and Geist Mono. Colours,
+radii and fonts are variables at the top of `public/styles.css`, under their
+Figma names, for both themes.
 
-Two places the system is applied with judgement rather than by rote:
+Three kinds of thing never look alike, because the safeguard depends on a reader
+telling them apart: what the model **claims** sits in a flat grey well with its
+source; what the person **decides** sits in raised cards and turns blue when
+switched on; and **code** is always on a dark surface, in both themes.
 
-- **Data tables stay square and hairline.** The system names "generic
-  consumer-app roundedness on data tables" as a thing to avoid, and a seat list
-  is a data table.
-- **Surfaces are differentiated by what they hold.** A claim the model made, a
-  decision the user has taken and generated code are three kinds of object:
-  claims are module cards with a tinted icon well and a cited source, decisions
-  are selectable rows that fill with brand tint when chosen, and code sits on
-  the system's dark `#0A0F1C` surface. The safeguard depends on a reader
-  telling provisional from settled at a glance, so they do not share one
-  treatment.
+"Your sign-off" sits beside every step with the five things being approved. When
+its button scrolls out of view, a bar at the foot of the window carries the same
+one. While code is being written the result page is already on screen and fills
+in as each piece of work really finishes, including a check failing and the code
+going back to be rewritten.
 
-Icons are 1.75px stroke with rounded caps inside `#EEF4FF` rounded-square
-wells, as the system specifies. The one bold moment is the understanding
-readout: the figure set large in cobalt with the model's own sentence beside
-it.
-
-`node app/test/shots.mjs` drives the whole wizard in headless Chrome against a
-stub model and writes `shots/*.png` for every screen in both themes, which is
-how the build gets looked at rather than assumed.
+`node test/browser/drive.mjs chromium <folder>` drives the whole wizard in both
+themes and at phone width, and saves a picture of every screen.
 
 ### Two worked examples
 
@@ -507,11 +494,14 @@ api/index.mjs           serverless entry point; mounts the same handler
 public/                 the UI, served as written -- no build step
   index.html              the shell
   styles.css              the whole design system
-  fonts/                  Plus Jakarta Sans + IBM Plex Mono, self-hosted
+  fonts/                  Geist and Geist Mono, self-hosted (OFL)
   app/                    ES modules the browser loads directly
     main.mjs                wizard state, step switching
-    chrome.mjs              top bar, stepper, sections, icons, live log
-    screens/                one module per step
+    chrome.mjs              one function per component on the Figma page
+    signoff.mjs             the five lines a person approves
+    checks.mjs              the eight checks, in plain words
+    highlight.mjs           colour for the code viewer
+    screens/                one module per step, and writing.mjs between 3 and 4
 vercel.json             routes every path to the function
 doctor.mjs              checks the build and every provider, and says what is wrong
 test/                   acceptance tests the sandbox gate runs

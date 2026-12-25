@@ -6,11 +6,12 @@
  * theme — and swaps the screen element when the step changes.
  */
 import { h, fill } from "./ui.mjs";
-import { describe, streamPost } from "./api.mjs";
-import { Established, Stepper, TopBar } from "./chrome.mjs";
+import { streamPost } from "./api.mjs";
+import { Backdrop, Progress, TopBar } from "./chrome.mjs";
 import { ScreenDocs } from "./screens/docs.mjs";
 import { ScreenReview } from "./screens/review.mjs";
 import { ScreenLanguage } from "./screens/language.mjs";
+import { ScreenWriting } from "./screens/writing.mjs";
 import { ScreenResult } from "./screens/result.mjs";
 
 const KEY = "ce-ib-theme";
@@ -25,6 +26,9 @@ const state = {
   choices: { scopes: [], fields: [], answers: {} },
   source: {},                 // what was typed on step 1
   schedule: "nightly",
+  writing: false,             // the page between steps 3 and 4
+  sentBack: null,             // what the first round of checks found, if anything
+  site: null,                 // something wrong with the site itself
   running: null,              // "read" or "write" while a request is out
   theme: document.documentElement.dataset.theme === "dark" ? "dark" : "light",
 };
@@ -34,9 +38,9 @@ const state = {
  * Session storage: gone when the tab closes, and never shared with another.
  */
 function persist() {
-  const { step, review, result, lang, choices, source, schedule, running } = state;
+  const { step, review, result, lang, choices, source, schedule, running, sentBack } = state;
   const put = (v) => sessionStorage.setItem(SAVED, JSON.stringify(v));
-  try { put({ step, review, result, lang, choices, source, schedule, running }); }
+  try { put({ step, review, result, lang, choices, source, schedule, running, sentBack }); }
   catch {
     // Too big to keep whole. The typed address alone is still worth having.
     try { put({ step: 1, source: { ...source, text: "" }, running }); } catch { /* storage unavailable */ }
@@ -56,10 +60,16 @@ const canShow = (step) => step === 1 || (step <= 3 && Boolean(state.review)) || 
 /** Something to say on arrival. Cleared by the first thing the person starts. */
 let notice = null;
 
-/** Move to a step and give it a place in the browser's history, so Back means back. */
-function go(step) {
+/**
+ * Move to a step and give it a place in the browser's history, so Back means
+ * back. The page shown while the code is being written has a place too, and the
+ * result takes it over: Back from either goes to the choice of language.
+ */
+function go(step, { writing = false, replace = false } = {}) {
+  notice = null;
   state.step = step;
-  history.pushState({ step }, "");
+  state.writing = writing;
+  history[replace ? "replaceState" : "pushState"]({ step }, "");
   render();
 }
 
@@ -76,67 +86,37 @@ const topbar = TopBar({
   },
 });
 
-const stepper = Stepper();
-const established = Established();
-const work = h("main", { class: "work" });
+const progress = Progress();
+const work = h("main", null);
 
 document.getElementById("root").append(
-  h("div", { class: "app" },
-    topbar.el,
-    h("div", { class: "glow" }, stepper.el, established.el, work)));
+  h("div", { class: "app" }, topbar.el,
+    h("div", { class: "stage" }, Backdrop(), h("div", { class: "body" }, progress.el, work))));
 
 /* ------------------------------------------------------------ plumbing */
 
-/** Only settled facts appear here; nothing provisional is promoted to it. */
-function known() {
-  const items = [];
-  if (state.review) {
-    items.push({ label: "API", value: state.review.spec.vendor });
-    items.push({ label: "Endpoints", value: state.review.spec.endpoints.length });
-    items.push({ label: "Sign-in", value: signIn(state.review.spec.auth.kind) });
-  }
-  if (state.step >= 3 && state.choices.scopes.length) {
-    const n = state.choices.scopes.length;
-    items.push({ label: "Collecting", value: `${n} source${n === 1 ? "" : "s"}` });
-  }
-  if (state.result) {
-    items.push({ label: "Written in", value: state.result.label });
-    items.push({ label: "Checks",
-                 value: state.result.blocking ? `${state.result.blocking} blocking` : "passed" });
-  }
-  return items;
-}
-
 function render() {
-  stepper.setStep(state.step);
-  established.set(known());
+  progress.setStep(state.writing ? 4 : state.step);
+  screen?.close?.();
 
-  if (state.step === 1) {
-    screen = ScreenDocs({ onSubmit: readDocs, initial: state.source });
-  } else if (state.step === 2 && state.review) {
-    screen = ScreenReview({
-      data: state.review, chosen: state.choices,
-      onChange: (c) => { state.choices = c; persist(); },
-      onContinue: () => go(3),
-      onBack: restart,
-    });
+  if (state.writing) screen = ScreenWriting({ state, onGenerate: generate });
+  else if (state.step === 1) screen = ScreenDocs({ state, onSubmit: readDocs });
+  else if (state.step === 2) {
+    screen = ScreenReview({ state, onChange: (c) => { state.choices = c; persist(); }, onContinue: () => go(3), onBack: restart });
   } else if (state.step === 3) {
     screen = ScreenLanguage({
-      languages: state.info?.languages ?? [],
-      picked: state.lang, schedule: state.schedule,
+      state, onGenerate: generate, onBack: () => go(2),
       onPick: (id) => { state.lang = id; persist(); },
       onSchedule: (id) => { state.schedule = id; persist(); },
-      onGenerate: generate,
-      onBack: () => { stop(); go(2); },
     });
-  } else if (state.step === 4 && state.result) {
-    screen = ScreenResult({ data: state.result, onRestart: restart, onRetry: () => go(3) });
-  }
+  } else screen = ScreenResult({ state, onRestart: restart, onRetry: () => go(3) });
 
   persist();
   fill(work, screen.el);
-  if (notice) screen.log?.({ tone: "er", text: notice });
-  window.scrollTo({ top: 0, behavior: "smooth" });
+  document.title = `${work.querySelector("h1").textContent} · CloudEagle`;
+  if (notice) screen.fail?.(...notice);
+  else if (state.step === 1 && state.site) screen.fail(...state.site);
+  window.scrollTo({ top: 0 });
 }
 
 /** Give up on a request that is still out: the person has moved on. */
@@ -153,23 +133,26 @@ async function run(kind, url, body, onDone) {
   state.running = kind;
   notice = null;
   persist();
-  const here = screen;
-  here.clearLog?.();
+  const here = screen, extra = {};
   here.setBusy?.(true);
   const settle = () => { state.running = null; abort = null; here.setBusy?.(false); persist(); };
 
   await streamPost(url, body, {
     signal: mine.signal,
-    onLog: (e) => here.log?.(describe(e)),
-    onError: (message, detail) => {
+    onLog: (e) => {
+      if (mine.signal.aborted) return;
+      if (e.stage === "docs" && e.event === "trimmed" && e.from && e.to) extra.trimmed = { from: e.from, to: e.to };
+      here.event?.(e);
+    },
+    onError: (message, detail, field) => {
       if (mine.signal.aborted) return;
       settle();
-      here.log?.({ tone: "er", text: detail ? `${message}\n${detail}` : message });
+      here.fail?.(message, detail, field);
     },
     onDone: (data) => {
       if (mine.signal.aborted) return;
       settle();
-      onDone(data);
+      onDone({ ...data, ...extra }, here);
     },
   });
 }
@@ -188,14 +171,23 @@ const readDocs = (body) => {
   });
 };
 
-const generate = () => run("write", "/api/generate", {
-  spec: state.review.spec, sessionId: state.review.sessionId, vendor: state.review.vendor,
-  // Carried so a deployed instance that never saw step 1 still generates from
-  // the documentation this browser actually reviewed.
-  reviewed: state.review.reviewed,
-  lang: state.lang, scopes: state.choices.scopes, fields: state.choices.fields,
-  answers: state.choices.answers, schedule: state.schedule,
-}, (data) => { state.result = data; go(4); });
+function generate() {
+  if (state.running) return;
+  notice = null;                         // it was about the last run, not this one
+  if (state.writing) render(); else go(3, { writing: true });
+  return run("write", "/api/generate", {
+    spec: state.review.spec, sessionId: state.review.sessionId, vendor: state.review.vendor,
+    // Carried so a deployed instance that never saw step 1 still generates from
+    // the documentation this browser actually reviewed.
+    reviewed: state.review.reviewed,
+    lang: state.lang, scopes: state.choices.scopes, fields: state.choices.fields,
+    answers: state.choices.answers, schedule: state.schedule,
+  }, (data, here) => {
+    state.result = data;
+    state.sentBack = here.first?.map(({ rule }) => ({ rule })) ?? null;
+    go(4, { replace: true });
+  });
+}
 
 function restart() {
   stop();
@@ -207,18 +199,11 @@ window.addEventListener("popstate", (e) => {
   const step = e.state?.step ?? 1;
   notice = null;
   stop();
+  state.writing = false;
   // Forward to a step whose data is gone would be an empty page.
   state.step = canShow(step) ? step : 1;
   render();
 });
-
-const SIGN_IN = {
-  bearer_token: "A pasted token",
-  oauth2: "Customer signs in",
-  api_key_header: "An API key",
-  basic: "User and password",
-};
-const signIn = (kind) => SIGN_IN[kind] ?? kind;
 
 /* --------------------------------------------------------------- start */
 
@@ -227,10 +212,15 @@ const interrupted = state.running;
 state.running = null;
 history.replaceState({ step: state.step }, "");
 if (interrupted) {
-  notice = `The page was reloaded while the AI was ${interrupted === "read" ? "reading" : "writing"}, ` +
-    "so that run was stopped.\nWhat you entered is still here. Press the button to start it again.";
+  notice = [`The page was reloaded while the AI was ${interrupted === "read" ? "reading" : "writing"}, so that run was stopped`,
+    "What you entered is still here. Press the button to start it again."];
 }
 render();
+
+function trouble(title, body) {
+  state.site = [title, body];
+  if (state.step === 1 && !state.running && !notice) screen.fail(title, body);
+}
 
 fetch("/api/providers")
   .then((r) => r.json())
@@ -239,10 +229,10 @@ fetch("/api/providers")
     // Arrived on step 3 by refresh, before the list of languages was known.
     if (state.step === 3 && !state.running) render();
     if (!info.ready) {
-      topbar.setWarning("This site has no AI key set up yet, so it cannot read or write anything.");
+      trouble("This site has no AI key set up yet", "So it cannot read or write anything. Whoever runs it needs to add one.");
     }
   })
   .catch(() => {
     state.info = { ready: false, unreachable: true, languages: [] };
-    topbar.setWarning("Server unreachable.");
+    trouble("The server cannot be reached", "Check your internet connection, then reload this page.");
   });

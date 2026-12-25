@@ -141,12 +141,12 @@ function explain(error) {
 
 /** The same, for documentation that could not be read. */
 function explainDocs(e) {
-  const paste = "You can also copy the text of the page and use “paste it instead”.";
+  const paste = "You can also copy the text of the page and use “Paste it instead”.";
   switch (e.kind) {
     case "bad_url": return ["That does not look like a web address.", "It should start with https:// and open in your browser."];
     case "not_found": return ["There is no page at that address.", `Open it in your browser to check it. ${paste}`];
     case "login": return ["That page needs a login, so we cannot read it.",
-      "Sign in yourself, copy the text of the page, and use “paste it instead” below the address box."];
+      "Sign in yourself, copy the text of the page, and use “Paste it instead” below the address box."];
     case "timeout": return ["That website did not answer.", `It may be slow or down. Try again in a minute. ${paste}`];
     case "empty": return ["We opened that page but there was no text on it to read.",
       `Some documentation only appears once a browser has built it. ${paste}`];
@@ -302,8 +302,10 @@ function sse(res, what, runId) {
     log: (e) => send("log", e),
     done: (d) => end("done", d),
     fail: (message, detail) => end("error", { message, detail: redact(detail) }),
-    failWith: ([plain, action], e) => end("error", {
-      message: plain, detail: `${action}\n\nTechnical detail: ${redact(e.message)}` }),
+    // `field` is set when what the person typed is at fault, so the page can
+    // say so beside it.
+    failWith: ([plain, action], e, field) => end("error", {
+      message: plain, detail: `${action}\n\nTechnical detail: ${redact(e.message)}`, field }),
   };
 }
 
@@ -374,13 +376,13 @@ export const handler = async (req, res) => {
           await resolveDocs({ url: body.url, vendor, text: body.text, signal: stream.signal }));
         if (Buffer.byteLength(JSON.stringify(docs)) > MAX_DOC_BYTES) {
           return stream.failWith(explainDocs({ kind: "too_big" }),
-            new Error(`${docs.length.toLocaleString()} characters of documentation`));
+            new Error(`${docs.length.toLocaleString()} characters of documentation`), "source");
         }
         if (entryProblem) stream.log({ stage: "docs", event: "entry_skipped", reason: entryProblem });
         stream.log({ stage: "docs", event: "done", files: names, chars: docs.length,
                      tokensEstimate: Math.round(docs.length / 4), trust });
       } catch (e) {
-        return stream.failWith(explainDocs(e), e);
+        return stream.failWith(explainDocs(e), e, "source");
       }
 
       const client = new Client({ preferred: body.provider, deadline, signal: stream.signal, onWait: stream.log });
@@ -404,7 +406,7 @@ export const handler = async (req, res) => {
         return stream.failWith(["We read that, but found no API in it.",
           "It may be a product page or a guide rather than the API reference. Look for a page that lists " +
           "addresses such as GET /users, and use that one."],
-          new Error(`no endpoints in ${names.join(", ")} (${docs.length.toLocaleString()} characters)`));
+          new Error(`no endpoints in ${names.join(", ")} (${docs.length.toLocaleString()} characters)`), "source");
       }
       return stream.done({
         sessionId: keepSession(docs, names, vendor, run.results, spec.vendor),

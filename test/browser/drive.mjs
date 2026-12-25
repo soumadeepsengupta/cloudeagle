@@ -47,13 +47,15 @@ for (let page = 0; page < MAX_PAGES; page++) {
 console.log(total + " people");`);
 
 /* A provider that waits when told to, so things can be done mid-run. */
-let delay = 300, badCode = false, asked = 0;
+const PY = ["calendly/__init__.py", "calendly/errors.py", "calendly/auth.py", "calendly/client.py", "calendly/connector.py", "tests/test_connector.py", "run_sync.py"]
+  .map((p) => "### FILE: " + p + "\n```python\n" + (/client/.test(p) ? "import logging\nlogger = logging.getLogger()\nMAX_PAGES = 50\n# retry on 429, always with timeout=30\nRETRY = {429, 503}" : "OK = True") + "\n```").join("\n");
+let delay = 300, badCode = false, asked = 0, python = false;
 const stub = createServer((req, res) => {
   asked++;
   let b = ""; req.on("data", (c) => { b += c; });
   req.on("end", () => setTimeout(() => {
     const spec = b.includes("convert SaaS API");
-    const text = spec ? JSON.stringify(SPEC) : badCode ? CODE.replace("let token =", "let let token =") : CODE;
+    const text = spec ? JSON.stringify(SPEC) : python ? PY : badCode ? CODE.replace("let token =", "let let token =") : CODE;
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ choices: [{ message: { content: text }, finish_reason: "stop" }], usage: { prompt_tokens: 24902, completion_tokens: 900 } }));
   }, delay));
@@ -95,8 +97,9 @@ async function open(theme = "light", viewport = { width: 1440, height: 900 }) {
   return page;
 }
 const title = (p) => p.locator("h1").innerText();
-const btn = (p, name) => p.getByRole("button", { name });
-const start = async (p) => { await p.locator("input").first().fill(""); await btn(p, /paste it instead/).click(); await p.locator("textarea").fill("GET /organization_memberships lists people. ".repeat(20)); await p.locator("input").first().fill("calendly"); await btn(p, "Read the documentation").click(); };
+// The sign-off card and the bar at the foot of the window carry the same buttons.
+const btn = (p, name) => p.getByRole("button", { name }).first();
+const start = async (p) => { await p.locator("input").first().fill(""); await btn(p, /Paste it instead/).click(); await p.locator("textarea").fill("GET /organization_memberships lists people. ".repeat(20)); await p.locator("input").first().fill("calendly"); await btn(p, "Read the documentation").click(); };
 const overflow = (p) => p.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
 
 for (const [theme, vp] of [["light"], ["dark"], ["light", { width: 390, height: 844 }], ["dark", { width: 390, height: 844 }]]) {
@@ -126,17 +129,17 @@ for (const [theme, vp] of [["light"], ["dark"], ["light", { width: 390, height: 
   posts = 0; delay = 900;
   await p.locator("input").first().fill("developer.calendly.com/api-docs");
   check(await btn(p, "Read the documentation").isEnabled(), "an address typed without https:// is accepted");
-  await btn(p, /paste it instead/).click(); await p.locator("textarea").fill("GET /x lists people. ".repeat(20));
+  await btn(p, /Paste it instead/).click(); await p.locator("textarea").fill("GET /x lists people. ".repeat(20));
   await btn(p, "Read the documentation").dblclick();
   await p.locator("textarea").focus(); await p.waitForTimeout(200);
   check(posts === 1, `double click: ${posts} request`);
-  check(/working · 0:0\d/.test(await p.locator(".working").innerText()), "the wait shows elapsed time");
+  check(/^0:0\d$/.test(await p.locator(".elapsed").innerText()), "the wait shows elapsed time");
   await p.context().close();
 }
 { // the line drops, and the run is still there
   const p = await open(); delay = 5000; cutNext = true; const before = asked;
   await start(p);
-  await p.getByText("The connection dropped. Reconnecting").waitFor({ timeout: 8000 });
+  await p.getByText("The connection dropped. Reconnecting").first().waitFor({ timeout: 8000 });
   await p.waitForFunction(() => /What the model found/.test(document.querySelector("h1").textContent), null, { timeout: 15000 });
   check(asked - before === 1, `dropped line: finishes by itself, with ${asked - before} request to the AI`);
   await p.context().close();
@@ -167,9 +170,36 @@ for (const [theme, vp] of [["light"], ["dark"], ["light", { width: 390, height: 
   await p.reload(); await p.getByText("so that run was stopped").waitFor({ timeout: 4000 });
   check(await btn(p, /Generate the integration/).isEnabled(), "refresh mid-run says so and can be restarted");
   await btn(p, /Generate the integration/).click(); await p.waitForTimeout(300);
+  check(/^Writing your/.test(await title(p)), "generating shows the result page filling in");
   await p.goBack(); delay = 100; await p.waitForTimeout(6500);
-  check(/What the model found/.test(await title(p)), "Back mid-run stays put when the old run would have finished");
+  check(/Which language/.test(await title(p)), "Back mid-run returns to the language and stays there when the old run would have finished");
   check(p.problems.length === 0, `no console errors in any of that ${p.problems.slice(0, 2).join(" | ")}`);
+  await p.context().close();
+}
+{ // what is at fault is said where it is
+  const p = await open();
+  await p.locator("input").first().fill("http://127.0.0.1:9/nothing-here");
+  await btn(p, "Read the documentation").click();
+  await p.locator(".field[data-error] .err").waitFor({ timeout: 8000 });
+  check(await btn(p, "Read the documentation").isEnabled(), "a bad address is reported beside the address, and can be tried again");
+  check(p.problems.length === 0, `nothing in the console ${p.problems.slice(0, 2).join(" | ")}`);
+  await p.context().close();
+}
+{ // the bar at the foot of the window, and a language that is not compiled here
+  const p = await open(); delay = 100;
+  await start(p); await p.waitForFunction(() => /What the model found/.test(document.querySelector("h1").textContent));
+  check(await p.locator(".dock").isHidden(), "the bottom bar stays away while the card's own button is in view");
+  await p.mouse.wheel(0, 1500); await p.locator(".dock").waitFor({ timeout: 3000 });
+  await p.locator(".dock").getByRole("button", { name: /Confirm and choose/ }).click();
+  check(/Which language/.test(await title(p)), "and carries the same button when it is not");
+  python = true;
+  await btn(p, /Python/).click(); await btn(p, /Generate the integration/).click();
+  await p.waitForFunction(() => /is ready/.test(document.querySelector("h1").textContent));
+  const said = await p.locator("main").innerText();
+  check(/not compiled/.test(said) && /Seven safety checks passed/.test(said) && !/Eight safety checks passed/.test(said), "python: seven checks are claimed, not eight");
+  check(/No stand-in run/.test(said), "python: says there is no practice run");
+  if (shots) await p.screenshot({ path: join(shots, "python.png"), fullPage: true });
+  python = false;
   await p.context().close();
 }
 { // blocked code
@@ -177,7 +207,7 @@ for (const [theme, vp] of [["light"], ["dark"], ["light", { width: 390, height: 
   await start(p); await p.waitForFunction(() => /What the model found/.test(document.querySelector("h1").textContent));
   await btn(p, /Confirm and choose/).click(); await btn(p, /Node\.js 20/).click(); await btn(p, /Generate the integration/).click();
   await p.waitForFunction(() => /did not pass its own checks/.test(document.querySelector("h1").textContent));
-  check(await btn(p, "Download it anyway").count() === 1, "blocked code is labelled as not fit to use");
+  check(await p.getByText("not fit to run").count() > 0 && await btn(p, "Build it again").isEnabled(), "blocked code is labelled as not fit to run");
   if (shots) await p.screenshot({ path: join(shots, "blocked.png"), fullPage: true });
   await p.context().close();
 }

@@ -116,7 +116,7 @@ export async function streamPost(url, body, { onLog, onDone, onError, signal }) 
         try { parsed = JSON.parse(data); } catch { continue; }
         if (event === "log") onLog?.(parsed);
         else if (event === "done") { settled = true; onDone?.(parsed); }
-        else if (event === "error") { settled = true; onError?.(parsed.message, parsed.detail); }
+        else if (event === "error") { settled = true; onError?.(parsed.message, parsed.detail, parsed.field); }
       }
     }
   }

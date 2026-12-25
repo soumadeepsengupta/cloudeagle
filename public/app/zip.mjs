@@ -80,8 +80,11 @@ export function makeZip(files) {
                   { type: "application/zip" });
 }
 
-export function downloadZip(filename, files) {
-  const url = URL.createObjectURL(makeZip(files));
+export const downloadZip = (filename, files) => download(filename, makeZip(files));
+export const downloadText = (filename, text) => download(filename, new Blob([text], { type: "text/plain" }));
+
+function download(filename, blob) {
+  const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
